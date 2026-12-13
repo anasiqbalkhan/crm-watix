@@ -1,13 +1,30 @@
 services:
-  # Whatomate app
-  app:
-    image: shridh0r/whatomate:latest
-    container_name: whatomate_app
+  # Caddy reverse proxy with automatic SSL
+  caddy:
+    image: caddy:2-alpine
+    container_name: watix_caddy
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
     networks:
-      - whatomate
+      - watix
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+      - caddy-logs:/var/log/caddy
+
+  # Watix app
+  app:
+    image: watix:latest
+    container_name: watix_app
+    restart: unless-stopped
+    expose:
+      - "8080"
+    networks:
+      - watix
     depends_on:
       db:
         condition: service_healthy
@@ -23,18 +40,18 @@ services:
   # PostgreSQL database
   db:
     image: postgres:17-alpine
-    container_name: whatomate_db
+    container_name: watix_db
     restart: unless-stopped
     networks:
-      - whatomate
+      - watix
     ports:
       - "127.0.0.1:5432:5432"
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-whatomate}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-whatomate}
-      POSTGRES_DB: ${POSTGRES_DB:-whatomate}
+      POSTGRES_USER: ${POSTGRES_USER:-watix}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-watix}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-whatomate} -d ${POSTGRES_DB:-whatomate}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-watix} -d ${POSTGRES_DB:-watix}"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -44,14 +61,15 @@ services:
   # Redis
   redis:
     image: redis:7-alpine
-    container_name: whatomate_redis
+    container_name: watix_redis
     restart: unless-stopped
     networks:
-      - whatomate
+      - watix
     ports:
       - "127.0.0.1:6379:6379"
+    command: redis-server --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD in docker/.env}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -59,8 +77,11 @@ services:
       - redis-data:/data
 
 networks:
-  whatomate:
+  watix:
 
 volumes:
   postgres-data:
   redis-data:
+  caddy-data:
+  caddy-config:
+  caddy-logs:
