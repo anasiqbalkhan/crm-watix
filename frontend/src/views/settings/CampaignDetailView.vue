@@ -86,6 +86,8 @@ interface Campaign {
   header_media_id?: string
   header_media_filename?: string
   header_media_mime_type?: string
+  carousel_card_media?: { header_media_id?: string; header_media_filename?: string; header_media_mime_type?: string }[]
+  carousel_button_params?: Record<string, string>[]
   status: string
   total_recipients: number
   sent_count: number
@@ -114,6 +116,7 @@ interface Template {
   body_content?: string
   header_type?: string
   header_content?: string
+  carousel_cards?: { header_type?: string; body_content?: string; buttons?: { type?: string; url?: string; text?: string }[] }[]
 }
 
 interface Recipient {
@@ -211,6 +214,97 @@ const {
   clear: clearMedia,
 } = useHeaderMedia(selectedTemplateHeaderType)
 const isUploadingMedia = ref(false)
+
+// --- Media Card Carousel: per-card static media (shared by every recipient) ---
+const cardMediaFiles = ref<(File | null)[]>([])
+const cardMediaPreviews = ref<(string | null)[]>([])
+const existingCardMediaUrls = ref<(string | null)[]>([])
+const showCardMediaUpload = ref<boolean[]>([])
+// One object per card, keyed by button index within that card — values for
+// card buttons that carry a {{..}} variable (e.g. a per-card product URL).
+const cardButtonParamValues = ref<Record<string, string>[]>([])
+
+function cardAcceptTypes(card: { header_type?: string }): string {
+  return card?.header_type === 'VIDEO' ? 'video/mp4,video/3gpp' : 'image/jpeg,image/png,image/webp'
+}
+
+function resetCardMediaState(cardCount: number) {
+  cardMediaFiles.value = Array.from({ length: cardCount }, () => null)
+  cardMediaPreviews.value = Array.from({ length: cardCount }, () => null)
+  existingCardMediaUrls.value = Array.from({ length: cardCount }, () => null)
+  showCardMediaUpload.value = Array.from({ length: cardCount }, () => false)
+  cardButtonParamValues.value = Array.from({ length: cardCount }, () => ({}))
+}
+
+// Buttons with a {{..}} variable need a value supplied at send time (Meta
+// rejects the campaign send otherwise — see internal/worker/worker.go). The
+// value is shared by every recipient, same as card media, keyed by the
+// button's index within the card (matching cardButtonComponents on the
+// backend, which reads params by button index).
+function cardButtonsNeedingValue(card: { buttons?: { type?: string; url?: string }[] }): { index: number; type: string }[] {
+  return (card.buttons || [])
+    .map((btn, index) => ({ index, type: (btn.type || '').toUpperCase(), url: btn.url }))
+    .filter((btn) => btn.type === 'URL' && btn.url?.includes('{{'))
+}
+
+function handleCardMediaFileChange(index: number, event: Event) {
+  const input = event.target as HTMLInputElement
+  const selected = input.files?.[0]
+  if (!selected) return
+  cardMediaFiles.value[index] = selected
+  if (cardMediaPreviews.value[index]) {
+    URL.revokeObjectURL(cardMediaPreviews.value[index]!)
+  }
+  cardMediaPreviews.value[index] = selected.type.startsWith('image/') ? URL.createObjectURL(selected) : null
+}
+
+function clearCardMediaFile(index: number) {
+  if (cardMediaPreviews.value[index]) {
+    URL.revokeObjectURL(cardMediaPreviews.value[index]!)
+  }
+  cardMediaFiles.value[index] = null
+  cardMediaPreviews.value[index] = null
+}
+
+async function loadExistingCardMedia() {
+  const media = campaign.value?.carousel_card_media || []
+  const urls: (string | null)[] = []
+  for (let i = 0; i < media.length; i++) {
+    if (!media[i]?.header_media_filename || !campaign.value?.id) {
+      urls.push(null)
+      continue
+    }
+    try {
+      const response = await campaignsService.getCardMedia(campaign.value.id, i)
+      const blob = new Blob([response.data], { type: (response.headers as any)['content-type'] })
+      urls.push(URL.createObjectURL(blob))
+    } catch {
+      urls.push(null)
+    }
+  }
+  existingCardMediaUrls.value = urls
+}
+
+function loadExistingCardButtonParams() {
+  const saved = campaign.value?.carousel_button_params || []
+  for (let i = 0; i < cardButtonParamValues.value.length; i++) {
+    cardButtonParamValues.value[i] = { ...(saved[i] || {}) }
+  }
+}
+
+// Flat list of per-card body variables, prefixed "card{index}_{name}" — the
+// same key convention the worker uses to resolve personalized card text per
+// recipient (see internal/templateutil.ResolveCarouselCardParams).
+const templateCardParamNames = computed<string[]>(() => {
+  const cards = selectedTemplate.value?.carousel_cards || []
+  const names: string[] = []
+  cards.forEach((card, i) => {
+    for (const name of extractParamNames(card.body_content)) {
+      names.push(`card${i}_${name}`)
+    }
+  })
+  return names
+})
 
 // Template parameter helpers. Header and body are tracked separately so that
 // a positional header {{1}} and body {{1}} (which Meta treats as distinct,
@@ -411,7 +505,20 @@ watch(() => form.value.template_id, async (newId) => {
   } else {
     selectedTemplate.value = null
   }
+  resetCardMediaState(selectedTemplate.value?.carousel_cards?.length || 0)
 })
+
+async function uploadSelectedCardMedia(campaignId: string) {
+  for (let i = 0; i < cardMediaFiles.value.length; i++) {
+    const file = cardMediaFiles.value[i]
+    if (!file) continue
+    try {
+      await campaignsService.uploadCardMedia(campaignId, i, file)
+    } catch {
+      toast.error(t('campaigns.cardMediaUploadFailed', `Failed to upload media for card ${i + 1}`))
+    }
+  }
+}
 
 async function save() {
   if (!form.value.name.trim()) {
@@ -426,6 +533,9 @@ async function save() {
       template_id: form.value.template_id || undefined,
       scheduled_at: form.value.scheduled_at || undefined,
     }
+    if (selectedTemplate.value?.carousel_cards?.length) {
+      payload.carousel_button_params = cardButtonParamValues.value
+    }
     if (isNew.value) {
       const response = await campaignsService.create(payload)
       const created = (response.data as any).data || response.data
@@ -436,6 +546,9 @@ async function save() {
         } catch {
           toast.error(t('campaigns.mediaUploadFailed', 'Failed to upload media'))
         }
+      }
+      if (created?.id) {
+        await uploadSelectedCardMedia(created.id)
       }
       hasChanges.value = false
       toast.success(t('campaigns.created', 'Campaign created'))
@@ -454,6 +567,7 @@ async function save() {
           isUploadingMedia.value = false
         }
       }
+      await uploadSelectedCardMedia(campaign.value!.id)
       await loadCampaign()
       hasChanges.value = false
       toast.success(t('campaigns.updated', 'Campaign updated'))
@@ -733,6 +847,7 @@ const csvColumns = computed<string[]>(() => {
   const cols = ['phone_number', 'name']
   if (templateHeaderParamName.value) cols.push('header')
   for (const p of templateBodyParamNames.value) cols.push(p)
+  for (const p of templateCardParamNames.value) cols.push(p)
   return cols
 })
 
@@ -869,6 +984,24 @@ async function addRecipientsFromCSV() {
         }
       }
 
+      // Carousel card variables: columns are named exactly "card{index}_{param}"
+      // (see templateCardParamNames) and map straight into template_params
+      // under that same key — that's the convention the worker uses to
+      // resolve each card's body text per recipient.
+      if (templateCardParamNames.value.length > 0) {
+        const cardParams: Record<string, any> = recipient.template_params || {}
+        for (const colName of templateCardParamNames.value) {
+          const colIdx = headers.findIndex((h, idx) => !usedIndices.has(idx) && h === colName.toLowerCase())
+          if (colIdx !== -1) {
+            cardParams[colName] = values[colIdx]?.trim() || ''
+            usedIndices.add(colIdx)
+          }
+        }
+        if (Object.keys(cardParams).length > 0) {
+          recipient.template_params = cardParams
+        }
+      }
+
       recipientsList.push(recipient)
     }
 
@@ -916,6 +1049,11 @@ onMounted(async () => {
     // Load media preview if exists
     if (campaign.value?.header_media_id) {
       loadExistingMedia()
+    }
+    if (campaign.value?.carousel_card_media?.length) {
+      resetCardMediaState(campaign.value.carousel_card_media.length)
+      loadExistingCardMedia()
+      loadExistingCardButtonParams()
     }
   }
 
@@ -1108,6 +1246,56 @@ onUnmounted(() => {
             @change="handleMediaFileChange"
             @clear="clearMedia"
           />
+        </div>
+
+        <!-- Media Card Carousel: static media per card, shared by every recipient -->
+        <div v-if="selectedTemplate?.carousel_cards?.length" class="space-y-3">
+          <div>
+            <Label class="text-xs">{{ $t('campaigns.carouselCardMedia', 'Carousel Card Media') }}</Label>
+            <p class="text-xs text-muted-foreground mt-0.5">{{ $t('campaigns.carouselCardMediaHint', 'This media is shared by every recipient. Card text can still be personalized per recipient via CSV.') }}</p>
+          </div>
+          <div v-for="(card, cIdx) in selectedTemplate.carousel_cards" :key="cIdx" class="space-y-1.5">
+            <Label class="text-xs">{{ $t('campaigns.card', 'Card') }} {{ Number(cIdx) + 1 }}</Label>
+            <div v-if="campaign?.carousel_card_media?.[Number(cIdx)]?.header_media_filename && !cardMediaFiles[Number(cIdx)]" class="rounded-lg border overflow-hidden">
+              <img
+                v-if="campaign.carousel_card_media[Number(cIdx)].header_media_mime_type?.startsWith('image/') && existingCardMediaUrls[Number(cIdx)]"
+                :src="existingCardMediaUrls[Number(cIdx)] ?? undefined"
+                class="w-full max-h-40 object-contain bg-muted"
+              />
+              <video
+                v-else-if="campaign.carousel_card_media[Number(cIdx)].header_media_mime_type?.startsWith('video/') && existingCardMediaUrls[Number(cIdx)]"
+                :src="existingCardMediaUrls[Number(cIdx)] ?? undefined"
+                controls
+                class="w-full max-h-40"
+              />
+              <div class="flex items-center gap-2 px-3 py-2 bg-muted/50 text-sm">
+                <Upload class="h-4 w-4 text-muted-foreground shrink-0" />
+                <span class="truncate flex-1">{{ campaign.carousel_card_media[Number(cIdx)].header_media_filename }}</span>
+                <Button v-if="isDraft" variant="ghost" size="sm" class="h-6 text-xs" @click="showCardMediaUpload[Number(cIdx)] = true">
+                  {{ $t('campaigns.replace', 'Replace') }}
+                </Button>
+              </div>
+            </div>
+            <HeaderMediaUpload
+              v-if="isDraft && (!campaign?.carousel_card_media?.[Number(cIdx)]?.header_media_filename || cardMediaFiles[Number(cIdx)] || showCardMediaUpload[Number(cIdx)])"
+              :file="cardMediaFiles[Number(cIdx)]"
+              :preview-url="cardMediaPreviews[Number(cIdx)]"
+              :accept-types="cardAcceptTypes(card)"
+              @change="(e: Event) => handleCardMediaFileChange(Number(cIdx), e)"
+              @clear="clearCardMediaFile(Number(cIdx))"
+            />
+            <!-- Values for card buttons with a {{..}} variable (e.g. a per-card
+                 product URL) — required or Meta rejects the campaign send. -->
+            <div v-for="btn in cardButtonsNeedingValue(card)" :key="btn.index" class="space-y-1">
+              <Label class="text-xs text-muted-foreground">{{ $t('campaigns.cardButtonUrlValue', 'Button URL value') }} ({{ card.buttons?.[btn.index]?.text }})</Label>
+              <Input
+                v-model="cardButtonParamValues[Number(cIdx)][String(btn.index)]"
+                :disabled="!isDraft"
+                :placeholder="$t('campaigns.cardButtonUrlValuePlaceholder', 'e.g. blue-elf')"
+                class="h-8 text-xs"
+              />
+            </div>
+          </div>
         </div>
 
         <!-- Schedule field hidden until scheduling functionality is implemented -->
@@ -1407,7 +1595,7 @@ onUnmounted(() => {
         <TabsContent value="csv" class="space-y-3 mt-3">
           <div class="space-y-1.5">
             <Label class="text-xs text-muted-foreground">
-              {{ $t('campaigns.csvFormatHint', 'CSV must include a phone_number (or phone, mobile, number) column. Optionally include a name column. For templates with a TEXT header variable, add a "header" column. Then one column per body parameter.') }}
+              {{ $t('campaigns.csvFormatHint', 'CSV must include a phone_number (or phone, mobile, number) column. Optionally include a name column. For templates with a TEXT header variable, add a "header" column. Then one column per body parameter. For carousel templates, card variables use columns named card0_1, card1_name, etc. — card media itself is uploaded once above, not per recipient.') }}
             </Label>
             <div class="flex items-center justify-between text-xs">
               <code class="bg-muted px-1.5 py-0.5 rounded">{{ csvHeaderRow }}</code>

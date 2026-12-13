@@ -92,6 +92,13 @@ type TemplateComponent struct {
 	Text    string           `json:"text,omitempty"`
 	Buttons []TemplateButton `json:"buttons,omitempty"`
 	Example *TemplateExample `json:"example,omitempty"`
+	Cards   []TemplateCard   `json:"cards,omitempty"` // Populated for CAROUSEL components
+}
+
+// TemplateCard represents one card of a CAROUSEL component, as returned by
+// Meta when fetching a Media Card Carousel template.
+type TemplateCard struct {
+	Components []TemplateComponent `json:"components"`
 }
 
 // TemplateButton represents a button in a template.

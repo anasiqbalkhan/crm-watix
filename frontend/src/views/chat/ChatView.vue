@@ -205,6 +205,67 @@ const {
   clear: clearTemplateHeaderMedia,
 } = useHeaderMedia(templateHeaderType)
 
+// Media Card Carousel template state — parallel arrays indexed the same as
+// selectedTemplate.value.carousel_cards.
+const templateCardFiles = ref<(File | null)[]>([])
+const templateCardPreviews = ref<(string | null)[]>([])
+const templateCardBodyParams = ref<Record<string, string>[]>([])
+const templateCardButtonParams = ref<Record<string, string>[]>([])
+
+function cardParamNames(card: any): string[] {
+  const matches = (card?.body_content || '').match(/\{\{([^}]+)\}\}/g) || []
+  return [...new Set(matches.map((m: string) => m.replace(/\{\{|\}\}/g, '').trim()))] as string[]
+}
+
+// Buttons that need a send-time value: URL buttons with a {{var}} (required),
+// QUICK_REPLY buttons optionally carrying a tracking payload. PHONE_NUMBER
+// buttons are static and never listed here.
+function cardButtonInputs(card: any): { index: number; text: string; type: string; required: boolean }[] {
+  const buttons = card?.buttons || []
+  return buttons
+    .map((btn: any, index: number) => {
+      if (btn.type === 'URL' && btn.url && /\{\{[^}]+\}\}/.test(btn.url)) {
+        return { index, text: btn.text || 'URL Button', type: 'URL', required: true }
+      }
+      if (btn.type === 'QUICK_REPLY') {
+        return { index, text: btn.text || 'Quick Reply', type: 'QUICK_REPLY', required: false }
+      }
+      return null
+    })
+    .filter((b: any): b is { index: number; text: string; type: string; required: boolean } => b !== null)
+}
+
+function cardAcceptTypes(card: any): string {
+  return card?.header_type === 'VIDEO' ? 'video/mp4,video/3gpp' : 'image/jpeg,image/png,image/webp'
+}
+
+function handleTemplateCardFile(index: number, event: Event) {
+  const input = event.target as HTMLInputElement
+  const selected = input.files?.[0]
+  if (!selected) return
+  templateCardFiles.value[index] = selected
+  if (templateCardPreviews.value[index]) {
+    URL.revokeObjectURL(templateCardPreviews.value[index]!)
+  }
+  templateCardPreviews.value[index] = selected.type.startsWith('image/') ? URL.createObjectURL(selected) : null
+}
+
+function clearTemplateCardFile(index: number) {
+  if (templateCardPreviews.value[index]) {
+    URL.revokeObjectURL(templateCardPreviews.value[index]!)
+  }
+  templateCardFiles.value[index] = null
+  templateCardPreviews.value[index] = null
+}
+
+function clearTemplateCardsMedia() {
+  templateCardPreviews.value.forEach(p => p && URL.revokeObjectURL(p))
+  templateCardFiles.value = []
+  templateCardPreviews.value = []
+  templateCardBodyParams.value = []
+  templateCardButtonParams.value = []
+}
+
 // Custom actions state
 const customActions = ref<CustomAction[]>([])
 const executingActionId = ref<string | null>(null)
@@ -1074,6 +1135,16 @@ function handleTemplateWithParams(template: any, paramNames: string[]) {
 
   clearTemplateHeaderMedia()
   templateButtonUrlParams.value = extractButtonUrlParams(template.buttons)
+
+  // Media Card Carousel: reset one media slot + one param map per card.
+  clearTemplateCardsMedia()
+  if (template.carousel_cards?.length) {
+    templateCardFiles.value = template.carousel_cards.map(() => null)
+    templateCardPreviews.value = template.carousel_cards.map(() => null)
+    templateCardBodyParams.value = template.carousel_cards.map(() => ({}))
+    templateCardButtonParams.value = template.carousel_cards.map(() => ({}))
+  }
+
   templateDialogOpen.value = true
 }
 
@@ -1108,6 +1179,31 @@ async function sendTemplateMessage() {
     return
   }
 
+  // Validate carousel cards: every card needs media, and every card body
+  // variable needs a value (mirrors the backend's per-card checks).
+  const cards: any[] = selectedTemplate.value.carousel_cards || []
+  if (cards.length > 0) {
+    const missingCardMedia = templateCardFiles.value.some(f => !f)
+    if (missingCardMedia) {
+      toast.error(t('chat.headerMediaRequired'))
+      return
+    }
+    const missingCardParam = cards.some((card, i) =>
+      cardParamNames(card).some(name => !templateCardBodyParams.value[i]?.[name]?.trim())
+    )
+    if (missingCardParam) {
+      toast.error(t('chat.parameterRequired'))
+      return
+    }
+    const missingCardButtonParam = cards.some((card, i) =>
+      cardButtonInputs(card).some(b => b.required && !templateCardButtonParams.value[i]?.[String(b.index)]?.trim())
+    )
+    if (missingCardButtonParam) {
+      toast.error(t('chat.parameterRequired'))
+      return
+    }
+  }
+
   // Build button params map: button index -> value
   const buttonParams: Record<string, string> | undefined =
     templateButtonUrlParams.value.length > 0
@@ -1121,6 +1217,14 @@ async function sendTemplateMessage() {
       ? { [templateHeaderParamName.value]: templateHeaderParamValue.value }
       : undefined
 
+  // Per-card payload: body/button params, only built for carousel templates.
+  const cardsPayload = cards.length > 0
+    ? cards.map((_, i) => ({
+        body_params: templateCardBodyParams.value[i] || {},
+        button_params: templateCardButtonParams.value[i] || {},
+      }))
+    : undefined
+
   isSendingTemplate.value = true
   try {
     await contactsStore.sendTemplate(
@@ -1130,7 +1234,9 @@ async function sendTemplateMessage() {
       selectedAccount.value || undefined,
       templateHeaderFile.value || undefined,
       buttonParams,
-      headerParams
+      headerParams,
+      cardsPayload,
+      cards.length > 0 ? templateCardFiles.value : undefined
     )
     toast.success(t('chat.templateSent'))
     templateDialogOpen.value = false
@@ -1141,6 +1247,7 @@ async function sendTemplateMessage() {
     templateHeaderParamValue.value = ''
     clearTemplateHeaderMedia()
     templateButtonUrlParams.value = []
+    clearTemplateCardsMedia()
   } catch (error: any) {
     const message = error.response?.data?.message || t('chat.templateSendFailed')
     toast.error(message)
@@ -2607,6 +2714,40 @@ async function sendMediaMessage() {
               class="h-9"
             />
           </div>
+          <!-- Media Card Carousel: per-card media + params -->
+          <div v-if="selectedTemplate?.carousel_cards?.length" class="space-y-4">
+            <div
+              v-for="(card, cIdx) in selectedTemplate.carousel_cards"
+              :key="cIdx"
+              class="border rounded-lg p-3 space-y-2"
+            >
+              <p class="text-xs font-medium text-muted-foreground">{{ $t('chat.card', 'Card') }} {{ Number(cIdx) + 1 }}</p>
+              <HeaderMediaUpload
+                :file="templateCardFiles[Number(cIdx)]"
+                :preview-url="templateCardPreviews[Number(cIdx)]"
+                :accept-types="cardAcceptTypes(card)"
+                :label="card.header_type === 'VIDEO' ? $t('chat.headerVideo') : $t('chat.headerImage')"
+                @change="(e: Event) => handleTemplateCardFile(Number(cIdx), e)"
+                @clear="clearTemplateCardFile(Number(cIdx))"
+              />
+              <div v-for="name in cardParamNames(card)" :key="name" class="space-y-1">
+                <label class="text-sm font-medium">{{ name }}</label>
+                <Input v-model="templateCardBodyParams[Number(cIdx)][name]" :placeholder="name" class="h-9" />
+              </div>
+              <div v-for="btnInput in cardButtonInputs(card)" :key="`card-${cIdx}-btn-${btnInput.index}`" class="space-y-1">
+                <label class="text-sm font-medium">
+                  {{ btnInput.text }}
+                  <span v-if="!btnInput.required" class="text-xs text-muted-foreground font-normal">({{ $t('common.optional', 'optional') }})</span>
+                </label>
+                <Input
+                  v-model="templateCardButtonParams[Number(cIdx)][String(btnInput.index)]"
+                  :placeholder="btnInput.type === 'URL' ? $t('chat.urlButtonParamPlaceholder') : $t('chat.quickReplyPayloadPlaceholder', 'Tracking value (optional)')"
+                  class="h-9"
+                />
+              </div>
+            </div>
+          </div>
+
           <div v-if="templatePreview" class="space-y-1">
             <label class="text-xs font-medium text-muted-foreground">{{ $t('chat.preview') }}</label>
             <div class="chat-bubble chat-bubble-outgoing ml-auto" style="max-width: 100%;">

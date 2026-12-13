@@ -32,6 +32,11 @@ func NewS3Client(cfg *config.StorageConfig) (*S3Client, error) {
 		opts.Credentials = credentials.NewStaticCredentialsProvider(cfg.S3Key, cfg.S3Secret, "")
 	}
 
+	if cfg.S3Endpoint != "" {
+		opts.BaseEndpoint = aws.String(cfg.S3Endpoint)
+		opts.UsePathStyle = true
+	}
+
 	client := s3.New(opts)
 	return &S3Client{client: client, bucket: cfg.S3Bucket}, nil
 }

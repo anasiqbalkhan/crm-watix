@@ -259,7 +259,9 @@ export const useContactsStore = defineStore('contacts', () => {
     accountName?: string,
     headerFile?: File,
     buttonParams?: Record<string, string>,
-    headerParams?: Record<string, string>
+    headerParams?: Record<string, string>,
+    cards?: { body_params?: Record<string, string>; button_params?: Record<string, string> }[],
+    cardFiles?: (File | null)[]
   ) {
     try {
       const response = await messagesService.sendTemplate(contactId, {
@@ -267,8 +269,9 @@ export const useContactsStore = defineStore('contacts', () => {
         template_params: templateParams,
         header_params: headerParams,
         button_params: buttonParams,
-        account_name: accountName
-      }, headerFile)
+        account_name: accountName,
+        cards
+      }, headerFile, cardFiles)
       const data = response.data.data || response.data
       // Use addMessage which has duplicate checking (WebSocket may also broadcast this)
       addMessage(data)

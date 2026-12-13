@@ -64,6 +64,13 @@ type OutgoingMessageRequest struct {
 	HeaderMediaFilename string            // Filename — required by Meta for DOCUMENT headers
 	ButtonURLParams     map[string]string // Button index (as string) -> dynamic URL param value
 
+	// Media Card Carousel templates. All three slices are indexed by card
+	// position (same order as Template.CarouselCards) and populated only
+	// when the template is a carousel.
+	CarouselCardMedia    []whatsapp.CardSendMedia // Per-card resolved header media (uploaded WhatsApp media ID + type)
+	CarouselBodyParams   []map[string]string      // Per-card body parameter values
+	CarouselButtonParams []map[string]string      // Per-card button parameter values (index within card -> value)
+
 	// WhatsApp Flow messages
 	FlowID          string // Meta Flow ID
 	FlowHeader      string // Optional header text for flow
@@ -218,6 +225,19 @@ func (a *App) SendOutgoingMessage(ctx context.Context, req OutgoingMessageReques
 			// Add URL/COPY_CODE button components with dynamic params
 			buttonComponents := whatsapp.ButtonURLParamsToComponents(req.ButtonURLParams, req.Template.Buttons)
 			components = append(components, buttonComponents...)
+			// Add the carousel component (Media Card Carousel templates only)
+			if len(req.Template.CarouselCards) > 0 {
+				carouselComponent, err := whatsapp.BuildCarouselComponent(
+					req.Template.CarouselCards, req.CarouselCardMedia,
+					req.CarouselBodyParams, req.CarouselButtonParams,
+				)
+				if err != nil {
+					return "", fmt.Errorf("failed to build carousel component: %w", err)
+				}
+				if carouselComponent != nil {
+					components = append(components, carouselComponent)
+				}
+			}
 			return a.WhatsApp.SendTemplateMessage(sendCtx, waAccount, rcpt, req.Template.Name, req.Template.Language, components)
 
 		case models.MessageTypeFlow:
@@ -321,6 +341,12 @@ func (a *App) createOutgoingMessage(req OutgoingMessageRequest, opts MessageSend
 			msg.Metadata = models.JSONB{
 				"template_name": req.Template.Name,
 				"template_id":   req.Template.ID.String(),
+			}
+			// Store resolved carousel cards so the chat bubble can render
+			// the same cards the recipient received.
+			if len(req.Template.CarouselCards) > 0 {
+				msg.Metadata["carousel_cards"] = []any(req.Template.CarouselCards)
+				msg.Metadata["carousel_card_media"] = req.CarouselCardMedia
 			}
 			// Store header media so it renders in the chat bubble
 			if req.MediaURL != "" {
@@ -650,6 +676,23 @@ type SendTemplateMessageRequest struct {
 	// name (named templates) or by "1" (positional). Optional — if absent, the
 	// value is looked up in TemplateParams as a fallback.
 	HeaderParams map[string]string `json:"header_params"`
+
+	// Cards for Media Card Carousel templates, indexed by card position
+	// (same order as the template's carousel_cards). Only used when the
+	// template is a carousel. In multipart requests, this comes from a JSON
+	// "cards" field, and each card's media file (if uploading fresh) is a
+	// separate multipart file field named "card_0_file", "card_1_file", etc.
+	Cards []CardSendRequest `json:"cards"`
+}
+
+// CardSendRequest carries one carousel card's send-time data: header media
+// (same 3-option priority as the template-level header — id > url > file)
+// plus its body/button parameter values.
+type CardSendRequest struct {
+	HeaderMediaID  string            `json:"header_media_id"`
+	HeaderMediaURL string            `json:"header_media_url"`
+	BodyParams     map[string]string `json:"body_params"`
+	ButtonParams   map[string]string `json:"button_params"`
 }
 
 // SendTemplateMessage sends a template message to a contact or phone number.
@@ -664,6 +707,8 @@ func (a *App) SendTemplateMessage(r *fastglue.Request) error {
 	var headerFileData []byte
 	var headerFileMimeType string
 	var headerFileFilename string
+	cardFileData := map[int][]byte{}
+	cardFileMimeType := map[int]string{}
 
 	contentType := string(r.RequestCtx.Request.Header.ContentType())
 	if strings.HasPrefix(contentType, "multipart/form-data") {
@@ -704,6 +749,39 @@ func (a *App) SendTemplateMessage(r *fastglue.Request) error {
 			if err := json.Unmarshal([]byte(v[0]), &req.HeaderParams); err != nil {
 				return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Invalid header_params JSON", nil, "")
 			}
+		}
+		// Parse cards from JSON string (Media Card Carousel templates)
+		if v := form.Value["cards"]; len(v) > 0 && v[0] != "" {
+			if err := json.Unmarshal([]byte(v[0]), &req.Cards); err != nil {
+				return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Invalid cards JSON", nil, "")
+			}
+		}
+		// Read per-card media files, named "card_0_file", "card_1_file", etc.
+		for key, files := range form.File {
+			var idx int
+			if n, err := fmt.Sscanf(key, "card_%d_file", &idx); err != nil || n != 1 {
+				continue
+			}
+			if len(files) == 0 {
+				continue
+			}
+			fh := files[0]
+			f, err := fh.Open()
+			if err != nil {
+				return r.SendErrorEnvelope(fasthttp.StatusBadRequest, fmt.Sprintf("Failed to read %s", key), nil, "")
+			}
+			data, err := io.ReadAll(f)
+			_ = f.Close()
+			if err != nil {
+				a.Log.Error("Failed to read card file", "error", err, "field", key)
+				return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to read %s", key), nil, "")
+			}
+			mime := fh.Header.Get("Content-Type")
+			if mime == "" {
+				mime = "application/octet-stream"
+			}
+			cardFileData[idx] = data
+			cardFileMimeType[idx] = mime
 		}
 		// Read header media file
 		if files := form.File["header_file"]; len(files) > 0 {
@@ -910,6 +988,96 @@ func (a *App) SendTemplateMessage(r *fastglue.Request) error {
 		}
 	}
 
+	// Resolve carousel cards (Media Card Carousel templates only): for each
+	// card, upload its header media (same id > url > file priority as the
+	// template-level header above) and validate the card's body variables
+	// are provided.
+	var cardMedia []whatsapp.CardSendMedia
+	var cardBodyParamsList []map[string]string
+	var cardButtonParamsList []map[string]string
+	if len(template.CarouselCards) > 0 {
+		cardMedia = make([]whatsapp.CardSendMedia, len(template.CarouselCards))
+		cardBodyParamsList = make([]map[string]string, len(template.CarouselCards))
+		cardButtonParamsList = make([]map[string]string, len(template.CarouselCards))
+
+		for i, raw := range template.CarouselCards {
+			cardDef, _ := raw.(map[string]any)
+			if cardDef == nil {
+				return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, fmt.Sprintf("Card %d has invalid stored data", i+1), nil, "")
+			}
+			cardHeaderType, _ := cardDef["header_type"].(string)
+
+			var cardReq CardSendRequest
+			if i < len(req.Cards) {
+				cardReq = req.Cards[i]
+			}
+
+			var mediaID string
+			var mediaData []byte
+			var mediaMime string
+			if cardReq.HeaderMediaID != "" {
+				mediaID = cardReq.HeaderMediaID
+			} else if cardReq.HeaderMediaURL != "" {
+				resp, err := http.Get(cardReq.HeaderMediaURL)
+				if err != nil {
+					return r.SendErrorEnvelope(fasthttp.StatusBadRequest, fmt.Sprintf("Card %d: failed to download header media from URL", i+1), nil, "")
+				}
+				defer resp.Body.Close() //nolint:errcheck
+				if resp.StatusCode != http.StatusOK {
+					return r.SendErrorEnvelope(fasthttp.StatusBadRequest, fmt.Sprintf("Card %d: header media URL returned status %d", i+1, resp.StatusCode), nil, "")
+				}
+				mediaData, err = io.ReadAll(resp.Body)
+				if err != nil {
+					a.Log.Error("Failed to read card header media from URL", "error", err, "card", i)
+					return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, fmt.Sprintf("Card %d: failed to read header media from URL", i+1), nil, "")
+				}
+				mediaMime = resp.Header.Get("Content-Type")
+				if mediaMime == "" {
+					mediaMime = "application/octet-stream"
+				}
+			} else if data, ok := cardFileData[i]; ok {
+				mediaData = data
+				mediaMime = cardFileMimeType[i]
+			}
+
+			if len(mediaData) > 0 {
+				waAcct := a.toWhatsAppAccount(account)
+				uploadedID, err := a.WhatsApp.UploadMedia(context.Background(), waAcct, mediaData, mediaMime, fmt.Sprintf("card_%d", i))
+				if err != nil {
+					a.Log.Error("Failed to upload carousel card media", "error", err, "card", i)
+					return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, fmt.Sprintf("Card %d: failed to upload header media to WhatsApp", i+1), nil, "")
+				}
+				mediaID = uploadedID
+			}
+
+			if mediaID == "" {
+				return r.SendErrorEnvelope(fasthttp.StatusBadRequest,
+					fmt.Sprintf("Card %d: header media is required (header_media_id, header_media_url, or card_%d_file)", i+1, i), nil, "")
+			}
+			cardMedia[i] = whatsapp.CardSendMedia{Type: cardHeaderType, ID: mediaID}
+
+			// Validate the card's own body variables (independent from the
+			// template's top-level body — Meta indexes them per component).
+			cardBodyContent, _ := cardDef["body_content"].(string)
+			cardParamNames := templateutil.ExtParamNames(cardBodyContent)
+			if len(cardParamNames) > 0 {
+				resolved := templateutil.ResolveParamsFromMap(cardParamNames, cardReq.BodyParams)
+				var missing []string
+				for j, name := range cardParamNames {
+					if j >= len(resolved) || resolved[j] == "" {
+						missing = append(missing, name)
+					}
+				}
+				if len(missing) > 0 {
+					return r.SendErrorEnvelope(fasthttp.StatusBadRequest,
+						fmt.Sprintf("Card %d: missing body parameters: %s", i+1, strings.Join(missing, ", ")), nil, "")
+				}
+			}
+			cardBodyParamsList[i] = cardReq.BodyParams
+			cardButtonParamsList[i] = cardReq.ButtonParams
+		}
+	}
+
 	// Check marketing opt-out
 	if contact.MarketingOptOut && strings.EqualFold(template.Category, "MARKETING") {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Contact has opted out of marketing messages", nil, "")
@@ -945,17 +1113,20 @@ func (a *App) SendTemplateMessage(r *fastglue.Request) error {
 
 	// Send using unified message sender
 	msgReq := OutgoingMessageRequest{
-		Account:             account,
-		Contact:             contact,
-		Type:                models.MessageTypeTemplate,
-		Template:            &template,
-		BodyParams:          req.TemplateParams,
-		HeaderParams:        req.HeaderParams,
-		HeaderMediaID:       headerMediaID,
-		HeaderMediaFilename: headerMediaFilename,
-		MediaURL:            headerLocalPath,
-		MediaMimeType:       headerMimeType,
-		ButtonURLParams:     buttonParams,
+		Account:              account,
+		Contact:              contact,
+		Type:                 models.MessageTypeTemplate,
+		Template:             &template,
+		BodyParams:           req.TemplateParams,
+		HeaderParams:         req.HeaderParams,
+		HeaderMediaID:        headerMediaID,
+		HeaderMediaFilename:  headerMediaFilename,
+		MediaURL:             headerLocalPath,
+		MediaMimeType:        headerMimeType,
+		ButtonURLParams:      buttonParams,
+		CarouselCardMedia:    cardMedia,
+		CarouselBodyParams:   cardBodyParamsList,
+		CarouselButtonParams: cardButtonParamsList,
 	}
 
 	opts := DefaultSendOptions()

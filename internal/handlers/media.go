@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/shridarpatil/whatomate/internal/models"
@@ -75,31 +77,49 @@ func getExtensionFromMimeType(mimeType string) string {
 	}
 }
 
-// DownloadAndSaveMedia downloads media from Meta and saves it locally
-// Returns the local file path (relative to media storage) or error
+// saveMediaData saves raw media bytes to either S3 or local storage.
+// Returns the relative path (e.g. "images/uuid.jpg") stored in the DB.
+func (a *App) saveMediaData(ctx context.Context, data []byte, mimeType, subdir, filename string) (string, error) {
+	relativePath := filepath.Join(subdir, filename)
+
+	if a.Config.Storage.Type == "s3" && a.S3Client != nil {
+		s3Key := "media/" + relativePath
+		if err := a.S3Client.Upload(ctx, s3Key, bytes.NewReader(data), mimeType); err != nil {
+			return "", fmt.Errorf("failed to upload to S3: %w", err)
+		}
+		a.Log.Info("Media saved to S3", "key", s3Key, "size", len(data))
+		return relativePath, nil
+	}
+
+	if err := a.ensureMediaDir(subdir); err != nil {
+		return "", fmt.Errorf("failed to create media directory: %w", err)
+	}
+	filePath := filepath.Join(a.getMediaStoragePath(), subdir, filename)
+	if err := os.WriteFile(filePath, data, 0644); err != nil {
+		return "", fmt.Errorf("failed to save media file: %w", err)
+	}
+	a.Log.Info("Media saved locally", "path", relativePath, "size", len(data))
+	return relativePath, nil
+}
+
+// DownloadAndSaveMedia downloads media from Meta and saves it to storage.
+// Returns the relative file path stored in the database.
 func (a *App) DownloadAndSaveMedia(ctx context.Context, mediaID string, mimeType string, account *whatsapp.Account) (string, error) {
-	// Get the media URL from Meta
 	mediaURL, err := a.WhatsApp.GetMediaURL(ctx, mediaID, account)
 	if err != nil {
 		return "", fmt.Errorf("failed to get media URL: %w", err)
 	}
 
-	// Download the media content
 	data, err := a.WhatsApp.DownloadMedia(ctx, mediaURL, account.AccessToken)
 	if err != nil {
 		return "", fmt.Errorf("failed to download media: %w", err)
 	}
 
-	// Determine file extension
 	ext := getExtensionFromMimeType(mimeType)
 	if ext == "" {
 		ext = ".bin"
 	}
 
-	// Generate unique filename
-	filename := uuid.New().String() + ext
-
-	// Determine subdirectory based on media type
 	var subdir string
 	switch {
 	case strings.HasPrefix(mimeType, "image/"):
@@ -112,22 +132,7 @@ func (a *App) DownloadAndSaveMedia(ctx context.Context, mediaID string, mimeType
 		subdir = "documents"
 	}
 
-	// Ensure directory exists
-	if err := a.ensureMediaDir(subdir); err != nil {
-		return "", fmt.Errorf("failed to create media directory: %w", err)
-	}
-
-	// Save file
-	filePath := filepath.Join(a.getMediaStoragePath(), subdir, filename)
-	if err := os.WriteFile(filePath, data, 0644); err != nil {
-		return "", fmt.Errorf("failed to save media file: %w", err)
-	}
-
-	// Return relative path for storage in database
-	relativePath := filepath.Join(subdir, filename)
-	a.Log.Info("Media saved", "path", relativePath, "size", len(data))
-
-	return relativePath, nil
+	return a.saveMediaData(ctx, data, mimeType, subdir, uuid.New().String()+ext)
 }
 
 // ServeMedia serves media files from local storage
@@ -177,6 +182,18 @@ func (a *App) ServeMedia(r *fastglue.Request) error {
 	// Check if message has media
 	if message.MediaURL == "" {
 		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "No media found", nil, "")
+	}
+
+	// If using S3 storage, redirect to a presigned URL
+	if a.Config.Storage.Type == "s3" && a.S3Client != nil {
+		s3Key := "media/" + filepath.ToSlash(message.MediaURL)
+		presignedURL, err := a.S3Client.GetPresignedURL(r.RequestCtx, s3Key, 15*time.Minute)
+		if err != nil {
+			a.Log.Error("Failed to generate presigned URL", "key", s3Key, "error", err)
+			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to generate media URL", nil, "")
+		}
+		r.RequestCtx.Redirect(presignedURL, fasthttp.StatusFound)
+		return nil
 	}
 
 	// Security: prevent directory traversal and symlink attacks

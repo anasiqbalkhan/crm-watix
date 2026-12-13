@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/shridarpatil/whatomate/internal/templateutil"
 )
 
 // TemplateSubmission represents a template to be submitted to Meta
@@ -21,6 +23,12 @@ type TemplateSubmission struct {
 	FooterContent   string
 	Buttons         []any
 	SampleValues    []any // For named: [{param_name: "name", value: "John"}, ...]
+
+	// Media Card Carousel cards (MARKETING category only). When non-empty, the
+	// template is submitted as a carousel: no top-level header/footer/buttons
+	// are sent — see buildCarouselTemplateComponents. Each element shape:
+	// {header_type, header_content, body_content, sample_values, buttons}.
+	CarouselCards []any
 
 	// Authentication template fields
 	AddSecurityRecommendation bool
@@ -167,6 +175,13 @@ func (c *Client) buildAuthComponents(template *TemplateSubmission) []map[string]
 
 // buildStandardComponents builds Meta API components for MARKETING/UTILITY templates.
 func (c *Client) buildStandardComponents(template *TemplateSubmission) ([]map[string]any, error) {
+	// Media Card Carousel templates have a completely different component
+	// structure (BODY + CAROUSEL only — no top-level header/footer/buttons),
+	// so they're handled by a dedicated builder.
+	if len(template.CarouselCards) > 0 {
+		return buildCarouselTemplateComponents(template)
+	}
+
 	components := []map[string]any{}
 
 	isNamedParams := template.ParameterFormat == "named" || hasNamedParams(template.BodyContent)
@@ -213,36 +228,9 @@ func (c *Client) buildStandardComponents(template *TemplateSubmission) ([]map[st
 	}
 
 	// Body component (required)
-	body := map[string]any{
-		"type": "BODY",
-		"text": template.BodyContent,
-	}
-	if strings.Contains(template.BodyContent, "{{") {
-		if isNamedParams {
-			namedExamples := extractNamedExamplesForComponent(template.SampleValues, "body", template.BodyContent)
-			if len(namedExamples) > 0 {
-				body["example"] = map[string]any{
-					"body_text_named_params": namedExamples,
-				}
-			} else {
-				varCount := strings.Count(template.BodyContent, "{{")
-				if varCount > 0 {
-					return nil, fmt.Errorf("sample values are required for template variables. Found %d variable(s) in body but no sample values provided", varCount)
-				}
-			}
-		} else {
-			bodyExamples := extractExamplesForComponent(template.SampleValues, "body")
-			if len(bodyExamples) > 0 {
-				body["example"] = map[string]any{
-					"body_text": [][]string{bodyExamples},
-				}
-			} else {
-				varCount := strings.Count(template.BodyContent, "{{")
-				if varCount > 0 {
-					return nil, fmt.Errorf("sample values are required for template variables. Found %d variable(s) in body but no sample values provided", varCount)
-				}
-			}
-		}
+	body, err := buildBodyComponent(template.BodyContent, template.SampleValues, isNamedParams)
+	if err != nil {
+		return nil, err
 	}
 	components = append(components, body)
 
@@ -255,135 +243,246 @@ func (c *Client) buildStandardComponents(template *TemplateSubmission) ([]map[st
 	}
 
 	// Buttons component
-	if len(template.Buttons) > 0 {
-		buttons := []map[string]any{}
-		for _, btn := range template.Buttons {
-			if btnMap, ok := btn.(map[string]any); ok {
-				btnType, _ := btnMap["type"].(string)
-				btnType = strings.ToUpper(btnType)
-				btnText, _ := btnMap["text"].(string)
-
-				if btnText == "" {
-					continue
-				}
-
-				button := map[string]any{}
-
-				switch btnType {
-				case "QUICK_REPLY":
-					button["type"] = "QUICK_REPLY"
-					button["text"] = btnText
-				case "URL":
-					btnURL, _ := btnMap["url"].(string)
-					if btnURL == "" {
-						continue
-					}
-					button["type"] = "URL"
-					button["text"] = btnText
-					button["url"] = btnURL
-					if strings.Contains(btnURL, "{{") {
-						switch ex := btnMap["example"].(type) {
-						case string:
-							if ex != "" {
-								button["example"] = []string{ex}
-							}
-						case []any:
-							if len(ex) > 0 {
-								if s, ok := ex[0].(string); ok && s != "" {
-									button["example"] = []string{s}
-								}
-							}
-						case []string:
-							if len(ex) > 0 && ex[0] != "" {
-								button["example"] = []string{ex[0]}
-							}
-						}
-					}
-				case "PHONE_NUMBER":
-					phoneNum, _ := btnMap["phone_number"].(string)
-					if phoneNum == "" {
-						continue
-					}
-					button["type"] = "PHONE_NUMBER"
-					button["text"] = btnText
-					button["phone_number"] = phoneNum
-				case "COPY_CODE":
-					button["type"] = "COPY_CODE"
-					button["text"] = btnText
-					switch ex := btnMap["example"].(type) {
-					case string:
-						if ex != "" {
-							button["example"] = ex
-						}
-					case []any:
-						if len(ex) > 0 {
-							if s, ok := ex[0].(string); ok && s != "" {
-								button["example"] = s
-							}
-						}
-					case []string:
-						if len(ex) > 0 && ex[0] != "" {
-							button["example"] = ex[0]
-						}
-					}
-				case "FLOW":
-					flowID, _ := btnMap["flow_id"].(string)
-					if flowID == "" {
-						continue
-					}
-					button["type"] = "FLOW"
-					button["text"] = btnText
-					button["flow_id"] = flowID
-					flowAction, _ := btnMap["flow_action"].(string)
-					if flowAction == "" {
-						flowAction = "navigate"
-					}
-					button["flow_action"] = flowAction
-					if screen, ok := btnMap["navigate_screen"].(string); ok && screen != "" {
-						button["navigate_screen"] = screen
-					}
-				case "VOICE_CALL":
-					button["type"] = "VOICE_CALL"
-					button["text"] = btnText
-				case "OTP":
-					button["type"] = "OTP"
-					otpType, _ := btnMap["otp_type"].(string)
-					if otpType == "" {
-						otpType = "COPY_CODE"
-					}
-					button["otp_type"] = otpType
-					if otpType == "ONE_TAP" || otpType == "ZERO_TAP" {
-						if pkg, ok := btnMap["package_name"].(string); ok && pkg != "" {
-							button["package_name"] = pkg
-						}
-						if hash, ok := btnMap["signature_hash"].(string); ok && hash != "" {
-							button["signature_hash"] = hash
-						}
-					}
-					if otpType == "ONE_TAP" {
-						if autofill, ok := btnMap["autofill_text"].(string); ok && autofill != "" {
-							button["autofill_text"] = autofill
-						}
-					}
-				default:
-					button["type"] = "QUICK_REPLY"
-					button["text"] = btnText
-				}
-
-				if len(button) > 0 {
-					buttons = append(buttons, button)
-				}
-			}
-		}
-		if len(buttons) > 0 {
-			components = append(components, map[string]any{
-				"type":    "BUTTONS",
-				"buttons": buttons,
-			})
-		}
+	if buttons := buildButtonList(template.Buttons); len(buttons) > 0 {
+		components = append(components, map[string]any{
+			"type":    "BUTTONS",
+			"buttons": buttons,
+		})
 	}
 
 	return components, nil
+}
+
+// buildBodyComponent builds a Meta API BODY component (used for both the
+// template's top-level body and each carousel card's body), including the
+// example values Meta requires when the content has variables.
+func buildBodyComponent(content string, sampleValues []any, isNamedParams bool) (map[string]any, error) {
+	body := map[string]any{
+		"type": "BODY",
+		"text": content,
+	}
+	if strings.Contains(content, "{{") {
+		if isNamedParams {
+			namedExamples := extractNamedExamplesForComponent(sampleValues, "body", content)
+			if len(namedExamples) > 0 {
+				body["example"] = map[string]any{
+					"body_text_named_params": namedExamples,
+				}
+			} else {
+				varCount := strings.Count(content, "{{")
+				if varCount > 0 {
+					return nil, fmt.Errorf("sample values are required for template variables. Found %d variable(s) in body but no sample values provided", varCount)
+				}
+			}
+		} else {
+			bodyExamples := extractExamplesForComponent(sampleValues, "body")
+			if len(bodyExamples) > 0 {
+				body["example"] = map[string]any{
+					"body_text": [][]string{bodyExamples},
+				}
+			} else {
+				varCount := strings.Count(content, "{{")
+				if varCount > 0 {
+					return nil, fmt.Errorf("sample values are required for template variables. Found %d variable(s) in body but no sample values provided", varCount)
+				}
+			}
+		}
+	}
+	return body, nil
+}
+
+// buildButtonList converts a template's raw buttons array into Meta API
+// button objects. Shared between top-level BUTTONS components and carousel
+// card BUTTONS components (cards only ever populate QUICK_REPLY, URL, and
+// PHONE_NUMBER — enforced by templateutil.ValidateCarouselCards — but the
+// builder itself stays generic so it's identical to the top-level path).
+func buildButtonList(rawButtons []any) []map[string]any {
+	buttons := []map[string]any{}
+	for _, btn := range rawButtons {
+		btnMap, ok := btn.(map[string]any)
+		if !ok {
+			continue
+		}
+		btnType, _ := btnMap["type"].(string)
+		btnType = strings.ToUpper(btnType)
+		btnText, _ := btnMap["text"].(string)
+
+		if btnText == "" {
+			continue
+		}
+
+		button := map[string]any{}
+
+		switch btnType {
+		case "QUICK_REPLY":
+			button["type"] = "QUICK_REPLY"
+			button["text"] = btnText
+		case "URL":
+			btnURL, _ := btnMap["url"].(string)
+			if btnURL == "" {
+				continue
+			}
+			button["type"] = "URL"
+			button["text"] = btnText
+			button["url"] = btnURL
+			if strings.Contains(btnURL, "{{") {
+				switch ex := btnMap["example"].(type) {
+				case string:
+					if ex != "" {
+						button["example"] = []string{ex}
+					}
+				case []any:
+					if len(ex) > 0 {
+						if s, ok := ex[0].(string); ok && s != "" {
+							button["example"] = []string{s}
+						}
+					}
+				case []string:
+					if len(ex) > 0 && ex[0] != "" {
+						button["example"] = []string{ex[0]}
+					}
+				}
+			}
+		case "PHONE_NUMBER":
+			phoneNum, _ := btnMap["phone_number"].(string)
+			if phoneNum == "" {
+				continue
+			}
+			button["type"] = "PHONE_NUMBER"
+			button["text"] = btnText
+			button["phone_number"] = phoneNum
+		case "COPY_CODE":
+			button["type"] = "COPY_CODE"
+			button["text"] = btnText
+			switch ex := btnMap["example"].(type) {
+			case string:
+				if ex != "" {
+					button["example"] = ex
+				}
+			case []any:
+				if len(ex) > 0 {
+					if s, ok := ex[0].(string); ok && s != "" {
+						button["example"] = s
+					}
+				}
+			case []string:
+				if len(ex) > 0 && ex[0] != "" {
+					button["example"] = ex[0]
+				}
+			}
+		case "FLOW":
+			flowID, _ := btnMap["flow_id"].(string)
+			if flowID == "" {
+				continue
+			}
+			button["type"] = "FLOW"
+			button["text"] = btnText
+			button["flow_id"] = flowID
+			flowAction, _ := btnMap["flow_action"].(string)
+			if flowAction == "" {
+				flowAction = "navigate"
+			}
+			button["flow_action"] = flowAction
+			if screen, ok := btnMap["navigate_screen"].(string); ok && screen != "" {
+				button["navigate_screen"] = screen
+			}
+		case "VOICE_CALL":
+			button["type"] = "VOICE_CALL"
+			button["text"] = btnText
+		case "OTP":
+			button["type"] = "OTP"
+			otpType, _ := btnMap["otp_type"].(string)
+			if otpType == "" {
+				otpType = "COPY_CODE"
+			}
+			button["otp_type"] = otpType
+			if otpType == "ONE_TAP" || otpType == "ZERO_TAP" {
+				if pkg, ok := btnMap["package_name"].(string); ok && pkg != "" {
+					button["package_name"] = pkg
+				}
+				if hash, ok := btnMap["signature_hash"].(string); ok && hash != "" {
+					button["signature_hash"] = hash
+				}
+			}
+			if otpType == "ONE_TAP" {
+				if autofill, ok := btnMap["autofill_text"].(string); ok && autofill != "" {
+					button["autofill_text"] = autofill
+				}
+			}
+		default:
+			button["type"] = "QUICK_REPLY"
+			button["text"] = btnText
+		}
+
+		if len(button) > 0 {
+			buttons = append(buttons, button)
+		}
+	}
+	return buttons
+}
+
+// buildCarouselTemplateComponents builds the Meta API components for a Media
+// Card Carousel template: a top-level BODY plus a single CAROUSEL component
+// containing each card's own HEADER (IMAGE/VIDEO), optional BODY, and
+// optional BUTTONS. See:
+// https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/marketing-templates/media-card-carousel-templates
+func buildCarouselTemplateComponents(template *TemplateSubmission) ([]map[string]any, error) {
+	if err := templateutil.ValidateCarouselCards(template.Category, template.CarouselCards); err != nil {
+		return nil, err
+	}
+
+	body, err := buildBodyComponent(template.BodyContent, template.SampleValues, template.ParameterFormat == "named" || hasNamedParams(template.BodyContent))
+	if err != nil {
+		return nil, err
+	}
+
+	cards := make([]map[string]any, 0, len(template.CarouselCards))
+	for i, raw := range template.CarouselCards {
+		card, _ := raw.(map[string]any)
+		if card == nil {
+			return nil, fmt.Errorf("card %d: invalid card data", i+1)
+		}
+
+		headerType, _ := card["header_type"].(string)
+		headerContent, _ := card["header_content"].(string)
+		cardComponents := []map[string]any{
+			{
+				"type":   "HEADER",
+				"format": strings.ToUpper(headerType),
+				"example": map[string]any{
+					"header_handle": []string{headerContent},
+				},
+			},
+		}
+
+		if cardBodyContent, _ := card["body_content"].(string); cardBodyContent != "" {
+			cardSampleValues, _ := card["sample_values"].([]any)
+			cardBody, err := buildBodyComponent(cardBodyContent, cardSampleValues, hasNamedParams(cardBodyContent))
+			if err != nil {
+				return nil, fmt.Errorf("card %d: %w", i+1, err)
+			}
+			cardComponents = append(cardComponents, cardBody)
+		}
+
+		if rawButtons, _ := card["buttons"].([]any); len(rawButtons) > 0 {
+			if buttons := buildButtonList(rawButtons); len(buttons) > 0 {
+				cardComponents = append(cardComponents, map[string]any{
+					"type":    "BUTTONS",
+					"buttons": buttons,
+				})
+			}
+		}
+
+		cards = append(cards, map[string]any{"components": cardComponents})
+	}
+
+	return []map[string]any{
+		body,
+		{
+			"type":  "CAROUSEL",
+			"cards": cards,
+		},
+	}, nil
 }
 
 // FetchTemplates fetches all templates from Meta's API

@@ -564,6 +564,147 @@ func ButtonURLParamsToComponents(buttonParams map[string]string, templateButtons
 	return components
 }
 
+// CardSendMedia holds the resolved header media for one carousel card at
+// send time (uploaded WhatsApp media ID, plus its type so the correct
+// "image"/"video" parameter key is used).
+type CardSendMedia struct {
+	Type string // "IMAGE" or "VIDEO" (case-insensitive; lowercased internally)
+	ID   string // WhatsApp media ID
+}
+
+// cardBodyComponent builds a carousel card's send-time "body" parameter
+// component from the card's body text and a flat param-name -> value map
+// (already scoped to this card — no card-index prefixing here, unlike the
+// campaign per-recipient flow which uses templateutil.ResolveCarouselCardParams).
+func cardBodyComponent(cardBodyContent string, params map[string]string) map[string]any {
+	paramNames := templateutil.ExtParamNames(cardBodyContent)
+	if len(paramNames) == 0 {
+		return nil
+	}
+	values := templateutil.ResolveParamsFromMap(paramNames, params)
+	if len(values) == 0 {
+		return nil
+	}
+	parameters := make([]map[string]any, len(values))
+	for i, v := range values {
+		parameters[i] = map[string]any{"type": "text", "text": v}
+	}
+	return map[string]any{"type": "body", "parameters": parameters}
+}
+
+// cardButtonComponents builds a carousel card's send-time button components.
+// Only URL buttons (variable required) and QUICK_REPLY buttons (optional
+// tracking payload) ever carry parameters; PHONE_NUMBER buttons are static
+// and never produce a component, matching Meta's spec.
+func cardButtonComponents(rawButtons []any, params map[string]string) []map[string]any {
+	var components []map[string]any
+	for i, raw := range rawButtons {
+		btn, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		btnType, _ := btn["type"].(string)
+		btnType = strings.ToUpper(btnType)
+		index := strconv.Itoa(i)
+		val := params[index]
+
+		switch btnType {
+		case "URL":
+			if val == "" {
+				continue
+			}
+			components = append(components, map[string]any{
+				"type":     "button",
+				"sub_type": "url",
+				"index":    index,
+				"parameters": []map[string]any{
+					{"type": "text", "text": val},
+				},
+			})
+		case "QUICK_REPLY":
+			if val == "" {
+				continue
+			}
+			components = append(components, map[string]any{
+				"type":     "button",
+				"sub_type": "quick_reply",
+				"index":    index,
+				"parameters": []map[string]any{
+					{"type": "payload", "payload": val},
+				},
+			})
+		}
+	}
+	return components
+}
+
+// BuildCarouselComponent builds the send-time "carousel" message component
+// for a Media Card Carousel template: one entry per card with its resolved
+// header media plus any body/button parameters. cardMedia, cardBodyParams,
+// and cardButtonParams are indexed by card position (same order as cards);
+// a missing entry means "no parameters for this card". Returns (nil, nil)
+// when cards is empty (i.e. this isn't a carousel template).
+//
+// https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/marketing-templates/media-card-carousel-templates
+func BuildCarouselComponent(cards []any, cardMedia []CardSendMedia, cardBodyParams, cardButtonParams []map[string]string) (map[string]any, error) {
+	if len(cards) == 0 {
+		return nil, nil
+	}
+
+	sendCards := make([]map[string]any, 0, len(cards))
+	for i, raw := range cards {
+		card, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("card %d: invalid card data", i+1)
+		}
+		if i >= len(cardMedia) || cardMedia[i].ID == "" {
+			return nil, fmt.Errorf("card %d: header media is required", i+1)
+		}
+
+		media := cardMedia[i]
+		mediaType := strings.ToLower(media.Type)
+		components := []map[string]any{
+			{
+				"type": "header",
+				"parameters": []map[string]any{
+					{
+						"type":    mediaType,
+						mediaType: map[string]any{"id": media.ID},
+					},
+				},
+			},
+		}
+
+		if cardBodyContent, _ := card["body_content"].(string); cardBodyContent != "" {
+			var bodyParams map[string]string
+			if i < len(cardBodyParams) {
+				bodyParams = cardBodyParams[i]
+			}
+			if bodyComp := cardBodyComponent(cardBodyContent, bodyParams); bodyComp != nil {
+				components = append(components, bodyComp)
+			}
+		}
+
+		var buttonParams map[string]string
+		if i < len(cardButtonParams) {
+			buttonParams = cardButtonParams[i]
+		}
+		if rawButtons, _ := card["buttons"].([]any); len(rawButtons) > 0 {
+			components = append(components, cardButtonComponents(rawButtons, buttonParams)...)
+		}
+
+		sendCards = append(sendCards, map[string]any{
+			"card_index": i,
+			"components": components,
+		})
+	}
+
+	return map[string]any{
+		"type":  "carousel",
+		"cards": sendCards,
+	}, nil
+}
+
 // SendFlowMessage sends an interactive WhatsApp Flow message
 // flowID is the Meta Flow ID, headerText is optional header, bodyText is the message body,
 // ctaText is the button text, flowToken is a unique token for tracking the flow response,

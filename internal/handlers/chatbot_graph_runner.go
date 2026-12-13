@@ -331,7 +331,17 @@ func (a *App) execChatPrompt(node *ChatNode, ctx *chatNodeCtx) (nodeOutcome, err
 
 	if ctx.consumed {
 		// Input was already consumed by an earlier blocking node in this
-		// run — defensive guard. Treat as fresh entry.
+		// run — send this node's prompt before yielding so the user sees
+		// the next question. Without this the flow advances silently and
+		// the customer never receives the follow-up. See issue #472.
+		if body != "" {
+			rendered := processTemplate(body, ctx.session.SessionData)
+			if err := a.sendAndSaveTextMessage(ctx.account, ctx.contact, rendered); err != nil {
+				a.Log.Error("send chained prompt", "node", node.ID, "session", ctx.session.ID, "error", err)
+			} else {
+				a.logSessionMessage(ctx.session.ID, models.DirectionOutgoing, rendered, node.ID)
+			}
+		}
 		return nodeOutcome{yield: true}, nil
 	}
 

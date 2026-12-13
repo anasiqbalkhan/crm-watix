@@ -289,8 +289,27 @@ export const messagesService = {
       }
     },
   ) => api.post(`/contacts/${contactId}/messages`, data),
-  sendTemplate: (contactId: string, data: { template_name: string; template_params?: Record<string, string>; header_params?: Record<string, string>; button_params?: Record<string, string>; account_name?: string }, headerFile?: File) => {
-    if (headerFile) {
+  sendTemplate: (
+    contactId: string,
+    data: {
+      template_name: string
+      template_params?: Record<string, string>
+      header_params?: Record<string, string>
+      button_params?: Record<string, string>
+      account_name?: string
+      // Media Card Carousel: one entry per card (same order as the template's
+      // carousel_cards), carrying that card's body/button param values.
+      cards?: { body_params?: Record<string, string>; button_params?: Record<string, string> }[]
+    },
+    headerFile?: File,
+    // One file per carousel card (same order as data.cards); null/undefined
+    // entries are skipped (that card must already have a value via cards[i]
+    // itself carrying no media — carousel sends always require a fresh file
+    // today, so every entry is expected to be set).
+    cardFiles?: (File | null)[]
+  ) => {
+    const hasCardFiles = cardFiles?.some(f => !!f)
+    if (headerFile || hasCardFiles) {
       const formData = new FormData()
       formData.append('contact_id', contactId)
       formData.append('template_name', data.template_name)
@@ -306,7 +325,15 @@ export const messagesService = {
       if (data.account_name) {
         formData.append('account_name', data.account_name)
       }
-      formData.append('header_file', headerFile)
+      if (data.cards) {
+        formData.append('cards', JSON.stringify(data.cards))
+      }
+      if (headerFile) {
+        formData.append('header_file', headerFile)
+      }
+      cardFiles?.forEach((file, i) => {
+        if (file) formData.append(`card_${i}_file`, file)
+      })
       return api.post('/messages/template', formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
       })
@@ -369,7 +396,17 @@ export const campaignsService = {
     })
   },
   getMedia: (campaignId: string) =>
-    api.get(`/campaigns/${campaignId}/media`, { responseType: 'arraybuffer' })
+    api.get(`/campaigns/${campaignId}/media`, { responseType: 'arraybuffer' }),
+  // Media Card Carousel: one static media file per card, shared by every recipient
+  uploadCardMedia: (campaignId: string, cardIndex: number, file: File) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return api.post(`/campaigns/${campaignId}/card-media/${cardIndex}`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' }
+    })
+  },
+  getCardMedia: (campaignId: string, cardIndex: number) =>
+    api.get(`/campaigns/${campaignId}/card-media/${cardIndex}`, { responseType: 'arraybuffer' })
 }
 
 export const chatbotService = {

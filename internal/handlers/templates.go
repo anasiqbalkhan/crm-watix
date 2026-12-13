@@ -27,6 +27,13 @@ type TemplateRequest struct {
 	Buttons         []any  `json:"buttons"`
 	SampleValues    []any  `json:"sample_values"`
 
+	// Media Card Carousel cards (MARKETING category only). When non-empty,
+	// header_type/header_content/footer_content/buttons above are ignored —
+	// carousel templates have no top-level header/footer/buttons, only a
+	// body plus 2-10 cards. Each element: {header_type, header_content,
+	// body_content, sample_values, buttons}.
+	CarouselCards []any `json:"carousel_cards"`
+
 	// Authentication template fields
 	AddSecurityRecommendation bool `json:"add_security_recommendation"` // Add "For your security, do not share this code."
 	CodeExpirationMinutes     int  `json:"code_expiration_minutes"`     // 1-90, 0 means no expiration footer
@@ -48,6 +55,7 @@ type TemplateResponse struct {
 	FooterContent             string    `json:"footer_content"`
 	Buttons                   []any     `json:"buttons"`
 	SampleValues              []any     `json:"sample_values"`
+	CarouselCards             []any     `json:"carousel_cards"`
 	AddSecurityRecommendation bool      `json:"add_security_recommendation"`
 	CodeExpirationMinutes     int       `json:"code_expiration_minutes"`
 	QualityRating             string    `json:"quality_rating"`
@@ -144,6 +152,12 @@ func (a *App) CreateTemplate(r *fastglue.Request) error {
 		}
 	}
 
+	// Validate carousel cards (MARKETING-only, 2-10 cards, consistent buttons
+	// across cards, etc.) — no-op when req.CarouselCards is empty.
+	if err := templateutil.ValidateCarouselCards(req.Category, req.CarouselCards); err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, err.Error(), nil, "")
+	}
+
 	// Verify account belongs to organization
 	if _, err := a.resolveWhatsAppAccount(orgID, req.WhatsAppAccount); err != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "WhatsApp account not found", nil, "")
@@ -163,6 +177,22 @@ func (a *App) CreateTemplate(r *fastglue.Request) error {
 		displayName = req.Name
 	}
 
+	// Carousel templates have no top-level header/footer/buttons — only a
+	// body plus 2-10 cards (each with its own header/body/buttons). Force
+	// these to their carousel-safe values server-side even if the frontend
+	// sent something else, so the stored template can never drift into an
+	// invalid combination.
+	headerType := strings.ToUpper(req.HeaderType)
+	headerContent := req.HeaderContent
+	footerContent := req.FooterContent
+	buttons := req.Buttons
+	if len(req.CarouselCards) > 0 {
+		headerType = "NONE"
+		headerContent = ""
+		footerContent = ""
+		buttons = nil
+	}
+
 	template := models.Template{
 		OrganizationID:            orgID,
 		WhatsAppAccount:           req.WhatsAppAccount,
@@ -171,12 +201,13 @@ func (a *App) CreateTemplate(r *fastglue.Request) error {
 		Language:                  req.Language,
 		Category:                  strings.ToUpper(req.Category),
 		Status:                    "DRAFT", // Local draft until submitted to Meta
-		HeaderType:                strings.ToUpper(req.HeaderType),
-		HeaderContent:             req.HeaderContent,
+		HeaderType:                headerType,
+		HeaderContent:             headerContent,
 		BodyContent:               req.BodyContent,
-		FooterContent:             req.FooterContent,
-		Buttons:                   convertToJSONBArray(req.Buttons),
+		FooterContent:             footerContent,
+		Buttons:                   convertToJSONBArray(buttons),
 		SampleValues:              convertToJSONBArray(req.SampleValues),
+		CarouselCards:             convertToJSONBArray(req.CarouselCards),
 		AddSecurityRecommendation: req.AddSecurityRecommendation,
 		CodeExpirationMinutes:     req.CodeExpirationMinutes,
 		CreatedByID:               &userID,
@@ -277,6 +308,21 @@ func (a *App) UpdateTemplate(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "code_expiration_minutes must be between 1 and 90", nil, "")
 	}
 
+	// Validate carousel cards using the effective (post-update) category and
+	// cards — req.CarouselCards nil means "leave as-is", same convention as
+	// Buttons/SampleValues below.
+	effectiveCategory := req.Category
+	if effectiveCategory == "" {
+		effectiveCategory = template.Category
+	}
+	effectiveCarouselCards := []any(template.CarouselCards)
+	if req.CarouselCards != nil {
+		effectiveCarouselCards = req.CarouselCards
+	}
+	if err := templateutil.ValidateCarouselCards(effectiveCategory, effectiveCarouselCards); err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, err.Error(), nil, "")
+	}
+
 	// Update fields
 	if req.DisplayName != "" {
 		template.DisplayName = req.DisplayName
@@ -300,6 +346,18 @@ func (a *App) UpdateTemplate(r *fastglue.Request) error {
 	}
 	if req.SampleValues != nil {
 		template.SampleValues = convertToJSONBArray(req.SampleValues)
+	}
+	if req.CarouselCards != nil {
+		template.CarouselCards = convertToJSONBArray(req.CarouselCards)
+	}
+	if len(effectiveCarouselCards) > 0 {
+		// Carousel templates have no top-level header/footer/buttons — force
+		// these server-side so the stored template can't drift into an
+		// invalid combination even if the frontend sent something else.
+		template.HeaderType = "NONE"
+		template.HeaderContent = ""
+		template.FooterContent = ""
+		template.Buttons = models.JSONBArray{}
 	}
 	template.AddSecurityRecommendation = req.AddSecurityRecommendation
 	template.CodeExpirationMinutes = req.CodeExpirationMinutes
@@ -387,6 +445,19 @@ func (a *App) SubmitTemplate(r *fastglue.Request) error {
 				template.HeaderType, strings.ToLower(template.HeaderType)), nil, "")
 	}
 
+	// Validate every carousel card has its sample media uploaded
+	for i, raw := range template.CarouselCards {
+		card, _ := raw.(map[string]any)
+		if card == nil {
+			continue
+		}
+		headerContent, _ := card["header_content"].(string)
+		if headerContent == "" {
+			return r.SendErrorEnvelope(fasthttp.StatusBadRequest,
+				fmt.Sprintf("Card %d has no sample media uploaded. Please upload a sample image/video for every card first.", i+1), nil, "")
+		}
+	}
+
 	// Get the WhatsApp account
 	account, err := a.resolveWhatsAppAccount(orgID, template.WhatsAppAccount)
 	if err != nil {
@@ -445,6 +516,7 @@ func (a *App) submitTemplateToMeta(account *models.WhatsAppAccount, template *mo
 		FooterContent:             template.FooterContent,
 		Buttons:                   template.Buttons,
 		SampleValues:              template.SampleValues,
+		CarouselCards:             template.CarouselCards,
 		AddSecurityRecommendation: template.AddSecurityRecommendation,
 		CodeExpirationMinutes:     template.CodeExpirationMinutes,
 	}
@@ -529,6 +601,30 @@ func (a *App) SyncTemplates(r *fastglue.Request) error {
 					buttons[i] = btn
 				}
 				template.Buttons = convertToJSONBArray(buttons)
+			case "CAROUSEL":
+				cards := make([]any, len(comp.Cards))
+				for i, card := range comp.Cards {
+					cardMap := map[string]any{}
+					for _, cardComp := range card.Components {
+						switch cardComp.Type {
+						case "HEADER":
+							cardMap["header_type"] = cardComp.Format
+							// Meta doesn't return the media handle on fetch (same as
+							// top-level IMAGE/VIDEO/DOCUMENT headers) — left blank
+							// until the user re-uploads sample media for edits.
+						case "BODY":
+							cardMap["body_content"] = cardComp.Text
+						case "BUTTONS":
+							btns := make([]any, len(cardComp.Buttons))
+							for j, btn := range cardComp.Buttons {
+								btns[j] = btn
+							}
+							cardMap["buttons"] = btns
+						}
+					}
+					cards[i] = cardMap
+				}
+				template.CarouselCards = convertToJSONBArray(cards)
 			}
 		}
 
@@ -548,6 +644,7 @@ func (a *App) SyncTemplates(r *fastglue.Request) error {
 				"body_content":     template.BodyContent,
 				"footer_content":   template.FooterContent,
 				"buttons":          template.Buttons,
+				"carousel_cards":   template.CarouselCards,
 				"deleted_at":       nil, // Restore soft-deleted template
 			}
 			// Only update quality_rating when Meta returned a value; otherwise
@@ -604,6 +701,7 @@ func templateToResponse(t models.Template) TemplateResponse {
 		FooterContent:             t.FooterContent,
 		Buttons:                   convertFromJSONBArray(t.Buttons),
 		SampleValues:              convertFromJSONBArray(t.SampleValues),
+		CarouselCards:             convertFromJSONBArray(t.CarouselCards),
 		AddSecurityRecommendation: t.AddSecurityRecommendation,
 		CodeExpirationMinutes:     t.CodeExpirationMinutes,
 		CreatedAt:                 t.CreatedAt.Format("2006-01-02T15:04:05Z"),

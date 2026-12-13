@@ -431,6 +431,13 @@ type Template struct {
 	Buttons         JSONBArray `gorm:"type:jsonb;default:'[]'" json:"buttons"`
 	SampleValues    JSONBArray `gorm:"type:jsonb;default:'[]'" json:"sample_values"`
 
+	// Media Card Carousel fields (MARKETING category only). When non-empty,
+	// this template is a carousel template: no top-level header/footer/buttons
+	// are sent to Meta — instead each element here is one card:
+	// {header_type, header_content, body_content, buttons}.
+	// See internal/templateutil/carousel.go for validation rules.
+	CarouselCards JSONBArray `gorm:"type:jsonb;default:'[]'" json:"carousel_cards"`
+
 	// Authentication template fields
 	AddSecurityRecommendation bool `gorm:"default:false" json:"add_security_recommendation"`
 	CodeExpirationMinutes     int  `gorm:"default:0" json:"code_expiration_minutes"`

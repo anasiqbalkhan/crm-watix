@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -878,9 +876,8 @@ func (a *App) SendMediaMessage(r *fastglue.Request) error {
 	return r.SendEnvelope(response)
 }
 
-// saveMediaLocally saves media data to local storage and returns the relative path
+// saveMediaLocally saves media data to storage (S3 or local) and returns the relative path.
 func (a *App) saveMediaLocally(data []byte, mimeType, filename string) (string, error) {
-	// Determine subdirectory based on MIME type
 	var subdir string
 	switch {
 	case strings.HasPrefix(mimeType, "image/"):
@@ -893,15 +890,8 @@ func (a *App) saveMediaLocally(data []byte, mimeType, filename string) (string, 
 		subdir = "documents"
 	}
 
-	// Ensure directory exists
-	if err := a.ensureMediaDir(subdir); err != nil {
-		return "", fmt.Errorf("failed to create media directory: %w", err)
-	}
-
-	// Get extension from MIME type or filename
 	ext := getExtensionFromMimeType(mimeType)
 	if ext == "" {
-		// Try to get from filename
 		if dotIdx := strings.LastIndex(filename, "."); dotIdx >= 0 {
 			ext = filename[dotIdx:]
 		} else {
@@ -909,20 +899,7 @@ func (a *App) saveMediaLocally(data []byte, mimeType, filename string) (string, 
 		}
 	}
 
-	// Generate unique filename
-	newFilename := uuid.New().String() + ext
-	filePath := filepath.Join(a.getMediaStoragePath(), subdir, newFilename)
-
-	// Save file
-	if err := os.WriteFile(filePath, data, 0644); err != nil {
-		return "", fmt.Errorf("failed to save media file: %w", err)
-	}
-
-	// Return relative path
-	relativePath := filepath.Join(subdir, newFilename)
-	a.Log.Info("Media saved locally", "path", relativePath, "size", len(data))
-
-	return relativePath, nil
+	return a.saveMediaData(context.Background(), data, mimeType, subdir, uuid.New().String()+ext)
 }
 
 // SendReactionRequest represents a request to send a reaction

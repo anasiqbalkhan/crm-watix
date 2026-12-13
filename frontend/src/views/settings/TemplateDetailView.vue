@@ -71,6 +71,7 @@ interface Template {
   footer_content: string
   buttons: any[]
   sample_values: any[]
+  carousel_cards: any[]
   add_security_recommendation: boolean
   code_expiration_minutes: number
   created_by_name: string
@@ -186,6 +187,7 @@ const form = ref({
   footer_content: '',
   buttons: [] as any[],
   sample_values: [] as any[],
+  carousel_cards: [] as any[],
   add_security_recommendation: false,
   code_expiration_minutes: 0,
 })
@@ -289,6 +291,149 @@ function addButton() {
 function removeButton(index: number) {
   form.value.buttons.splice(index, 1)
 }
+
+// --- Media Card Carousel ---
+// https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/marketing-templates/media-card-carousel-templates
+const MIN_CAROUSEL_CARDS = 2
+const MAX_CAROUSEL_CARDS = 10
+const MAX_CARD_BODY_CHARS = 160
+
+const isCarousel = computed(() => form.value.carousel_cards.length > 0)
+
+const carouselButtonTypes = [
+  { value: 'QUICK_REPLY', label: 'Quick Reply' },
+  { value: 'URL', label: 'URL' },
+  { value: 'PHONE_NUMBER', label: 'Phone Number' },
+]
+
+// Per-card media upload state, indexed the same as form.value.carousel_cards
+const cardMediaFiles = ref<(File | null)[]>([])
+const cardMediaUploading = ref<boolean[]>([])
+const cardMediaFilenames = ref<string[]>([])
+
+function newCard() {
+  return { header_type: 'IMAGE', header_content: '', body_content: '', buttons: [] as any[] }
+}
+
+function enableCarousel() {
+  form.value.header_type = 'NONE'
+  form.value.header_content = ''
+  form.value.footer_content = ''
+  form.value.buttons = []
+  form.value.carousel_cards = [newCard(), newCard()]
+  cardMediaFiles.value = [null, null]
+  cardMediaUploading.value = [false, false]
+  cardMediaFilenames.value = ['', '']
+}
+
+function disableCarousel() {
+  form.value.carousel_cards = []
+  cardMediaFiles.value = []
+  cardMediaUploading.value = []
+  cardMediaFilenames.value = []
+}
+
+function addCard() {
+  if (form.value.carousel_cards.length >= MAX_CAROUSEL_CARDS) {
+    toast.error(t('templates.maxCards', `Maximum ${MAX_CAROUSEL_CARDS} cards allowed`))
+    return
+  }
+  form.value.carousel_cards.push(newCard())
+  cardMediaFiles.value.push(null)
+  cardMediaUploading.value.push(false)
+  cardMediaFilenames.value.push('')
+}
+
+function removeCard(index: number) {
+  if (form.value.carousel_cards.length <= MIN_CAROUSEL_CARDS) {
+    toast.error(t('templates.minCards', `A carousel needs at least ${MIN_CAROUSEL_CARDS} cards`))
+    return
+  }
+  form.value.carousel_cards.splice(index, 1)
+  cardMediaFiles.value.splice(index, 1)
+  cardMediaUploading.value.splice(index, 1)
+  cardMediaFilenames.value.splice(index, 1)
+}
+
+function onCardFileChange(index: number, event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.files && input.files.length > 0) {
+    cardMediaFiles.value[index] = input.files[0]
+    cardMediaFilenames.value[index] = input.files[0].name
+    form.value.carousel_cards[index].header_content = ''
+  }
+}
+
+async function uploadCardMedia(index: number) {
+  const file = cardMediaFiles.value[index]
+  if (!file) return
+  if (!form.value.whatsapp_account) {
+    toast.error(t('templates.selectAccountFirst', 'Select an account first'))
+    return
+  }
+  cardMediaUploading.value[index] = true
+  try {
+    const response = await templatesService.uploadMedia(form.value.whatsapp_account, file)
+    const data = (response.data as any).data
+    form.value.carousel_cards[index].header_content = data.handle
+    toast.success(t('templates.mediaUploadedSuccess', 'Media uploaded successfully'))
+  } catch (err) {
+    toast.error(getErrorMessage(err, t('templates.uploadFailed', 'Upload failed')))
+  } finally {
+    cardMediaUploading.value[index] = false
+  }
+}
+
+function addCardButton(cardIndex: number) {
+  const card = form.value.carousel_cards[cardIndex]
+  if (card.buttons.length >= 2) {
+    toast.error(t('templates.maxCardButtons', 'Maximum 2 buttons per card'))
+    return
+  }
+  card.buttons.push({ type: 'QUICK_REPLY', text: '' })
+}
+
+function removeCardButton(cardIndex: number, btnIndex: number) {
+  form.value.carousel_cards[cardIndex].buttons.splice(btnIndex, 1)
+}
+
+// Mirrors the backend's templateutil.ValidateCarouselCards so save() can
+// surface the same rules before hitting the API.
+const carouselValidationError = computed<string | null>(() => {
+  if (!isCarousel.value) return null
+  const cards = form.value.carousel_cards
+
+  if (form.value.category !== 'MARKETING') {
+    return t('templates.carouselMarketingOnly', 'Carousel templates must use the MARKETING category')
+  }
+  if (cards.length < MIN_CAROUSEL_CARDS || cards.length > MAX_CAROUSEL_CARDS) {
+    return t('templates.carouselCardCount', `A carousel must have between ${MIN_CAROUSEL_CARDS} and ${MAX_CAROUSEL_CARDS} cards`)
+  }
+
+  let bodyPresentOnFirst: boolean | null = null
+  let refButtonTypes: string | null = null
+  for (const card of cards) {
+    if (!card.header_content) {
+      return t('templates.carouselMediaRequired', 'Every card needs sample media uploaded')
+    }
+    const bodyPresent = !!card.body_content
+    if (bodyPresentOnFirst === null) {
+      bodyPresentOnFirst = bodyPresent
+    } else if (bodyPresent !== bodyPresentOnFirst) {
+      return t('templates.carouselBodyConsistency', 'Either all cards must have body text, or none of them can')
+    }
+    if ((card.body_content || '').length > MAX_CARD_BODY_CHARS) {
+      return t('templates.carouselBodyTooLong', `Card body text must be ${MAX_CARD_BODY_CHARS} characters or fewer`)
+    }
+    const types = JSON.stringify((card.buttons || []).map((b: any) => b.type))
+    if (refButtonTypes === null) {
+      refButtonTypes = types
+    } else if (types !== refButtonTypes) {
+      return t('templates.carouselButtonConsistency', 'All cards must have the same buttons (same count, types, and order)')
+    }
+  }
+  return null
+})
 
 const breadcrumbs = computed(() => [
   { label: t('nav.templates', 'Templates'), href: '/templates' },
@@ -411,6 +556,12 @@ function syncForm() {
       example: Array.isArray(b.example) ? b.example[0] ?? '' : b.example,
     })),
     sample_values: template.value.sample_values || [],
+    carousel_cards: (template.value.carousel_cards || []).map((c: any) => ({
+      header_type: c.header_type || 'IMAGE',
+      header_content: c.header_content || '',
+      body_content: c.body_content || '',
+      buttons: c.buttons || [],
+    })),
     add_security_recommendation: template.value.add_security_recommendation || false,
     code_expiration_minutes: template.value.code_expiration_minutes || 0,
   }
@@ -422,6 +573,10 @@ function syncForm() {
   } else {
     headerMediaHandle.value = ''
   }
+  // Reset per-card upload state to match the restored card count
+  cardMediaFiles.value = form.value.carousel_cards.map(() => null)
+  cardMediaUploading.value = form.value.carousel_cards.map(() => false)
+  cardMediaFilenames.value = form.value.carousel_cards.map(() => '')
 }
 
 // Track form changes
@@ -446,6 +601,10 @@ watch(() => form.value.category, (newCat, oldCat) => {
     form.value.add_security_recommendation = false
     form.value.code_expiration_minutes = 0
   }
+  // Carousel cards are MARKETING-only — clear them if the user switches away
+  if (newCat !== 'MARKETING' && isCarousel.value) {
+    disableCarousel()
+  }
 })
 
 async function save() {
@@ -457,11 +616,15 @@ async function save() {
     toast.error(t('templates.bodyRequired', 'Body content is required'))
     return
   }
-  if (!isAuthentication.value
+  if (!isAuthentication.value && !isCarousel.value
     && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(form.value.header_type)
     && !form.value.header_content) {
     const fallback = `Upload a sample ${form.value.header_type.toLowerCase()} before saving — Meta requires it for template approval.`
     toast.error(t('templates.headerMediaRequired', fallback))
+    return
+  }
+  if (carouselValidationError.value) {
+    toast.error(carouselValidationError.value)
     return
   }
   if (!isAuthentication.value) {
@@ -511,6 +674,7 @@ async function save() {
       footer_content: isAuthentication.value ? '' : form.value.footer_content,
       buttons: form.value.buttons,
       sample_values: form.value.sample_values,
+      carousel_cards: form.value.carousel_cards,
       add_security_recommendation: form.value.add_security_recommendation,
       code_expiration_minutes: form.value.code_expiration_minutes || 0,
     }
@@ -763,7 +927,20 @@ onMounted(async () => {
         <CardTitle class="text-sm font-medium">{{ $t('templates.content', 'Content') }}</CardTitle>
       </CardHeader>
       <CardContent class="space-y-4">
-        <div v-if="!isAuthentication" class="space-y-1.5">
+        <!-- Media Card Carousel toggle (MARKETING only) -->
+        <div v-if="!isAuthentication && form.category === 'MARKETING'" class="flex items-center gap-2">
+          <input
+            id="use-carousel"
+            type="checkbox"
+            :checked="isCarousel"
+            @change="($event.target as HTMLInputElement).checked ? enableCarousel() : disableCarousel()"
+            :disabled="!canWrite || !isEditable"
+            class="h-4 w-4 rounded border-gray-300"
+          />
+          <Label for="use-carousel" class="text-xs cursor-pointer">{{ $t('templates.useCarousel', 'Media Card Carousel (2-10 product cards)') }}</Label>
+        </div>
+
+        <div v-if="!isAuthentication && !isCarousel" class="space-y-1.5">
           <Label class="text-xs">{{ $t('templates.headerType', 'Header Type') }}</Label>
           <Select v-model="form.header_type" :disabled="!canWrite || !isEditable">
             <SelectTrigger><SelectValue /></SelectTrigger>
@@ -774,14 +951,14 @@ onMounted(async () => {
             </SelectContent>
           </Select>
         </div>
-        <div v-if="form.header_type === 'TEXT'" class="space-y-1.5">
+        <div v-if="!isCarousel && form.header_type === 'TEXT'" class="space-y-1.5">
           <Label class="text-xs" for="header-content">{{ $t('templates.headerContent', 'Header Content') }}</Label>
           <Input id="header-content" v-model="form.header_content" :disabled="!canWrite || !isEditable" />
           <p v-if="hasTooManyHeaderVariables" class="text-xs text-destructive" v-text="headerTooManyVariablesHint" />
         </div>
 
         <!-- Header Media Upload for IMAGE/VIDEO/DOCUMENT -->
-        <div v-else-if="['IMAGE', 'VIDEO', 'DOCUMENT'].includes(form.header_type)" class="space-y-3">
+        <div v-else-if="!isCarousel && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(form.header_type)" class="space-y-3">
           <Label class="text-xs">{{ $t('templates.headerSample', 'Header') }} {{ form.header_type.toLowerCase() }}</Label>
           <div class="flex items-center gap-2">
             <div class="flex-1">
@@ -1012,8 +1189,139 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Buttons (hidden for auth templates — OTP managed via selector above) -->
-        <div v-if="!isAuthentication" class="space-y-3">
+        <!-- Media Card Carousel: cards editor -->
+        <div v-if="isCarousel" class="space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <Label class="text-xs">{{ $t('templates.carouselCards', 'Cards') }}</Label>
+              <p class="text-xs text-muted-foreground mt-0.5">{{ $t('templates.carouselCardsHint', 'Each card needs an image or video, and optionally a body and up to 2 buttons. All cards must use the same buttons.') }}</p>
+            </div>
+            <Button
+              v-if="canWrite && isEditable"
+              type="button" variant="outline" size="xs" class="h-7 text-xs"
+              @click="addCard"
+              :disabled="form.carousel_cards.length >= MAX_CAROUSEL_CARDS"
+            >
+              <Plus class="h-3 w-3 mr-1" /> {{ $t('templates.addCard', 'Add Card') }}
+            </Button>
+          </div>
+
+          <div v-for="(card, cIdx) in form.carousel_cards" :key="cIdx" class="border rounded-lg p-3 space-y-3">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-medium">{{ $t('templates.card', 'Card') }} {{ cIdx + 1 }}</span>
+              <Button
+                v-if="canWrite && isEditable"
+                type="button" variant="ghost" size="sm" class="h-7 w-7 p-0"
+                @click="removeCard(cIdx)"
+                :disabled="form.carousel_cards.length <= MIN_CAROUSEL_CARDS"
+              >
+                <X class="h-3.5 w-3.5 text-destructive" />
+              </Button>
+            </div>
+
+            <div class="space-y-1.5">
+              <Label class="text-xs">{{ $t('templates.headerType', 'Header Type') }}</Label>
+              <Select v-model="card.header_type" :disabled="!canWrite || !isEditable">
+                <SelectTrigger class="h-8 text-xs"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="IMAGE">{{ $t('templates.image', 'Image') }}</SelectItem>
+                  <SelectItem value="VIDEO">{{ $t('templates.video', 'Video') }}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div class="space-y-2">
+              <Label class="text-xs">{{ $t('templates.headerSample', 'Header') }} {{ card.header_type.toLowerCase() }}</Label>
+              <div class="flex items-center gap-2">
+                <input
+                  type="file"
+                  :accept="card.header_type === 'VIDEO' ? 'video/mp4,video/3gpp' : 'image/jpeg,image/png,image/webp'"
+                  :disabled="!canWrite || !isEditable"
+                  @change="onCardFileChange(cIdx, $event)"
+                  class="flex-1 text-sm file:mr-4 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-medium file:bg-primary file:text-primary-foreground hover:file:bg-primary/90 cursor-pointer"
+                />
+                <Button
+                  type="button" size="sm"
+                  @click="uploadCardMedia(cIdx)"
+                  :disabled="!cardMediaFiles[cIdx] || cardMediaUploading[cIdx]"
+                >
+                  <Loader2 v-if="cardMediaUploading[cIdx]" class="h-3.5 w-3.5 mr-1 animate-spin" />
+                  <Upload v-else class="h-3.5 w-3.5 mr-1" />
+                  {{ $t('templates.uploadMedia', 'Upload') }}
+                </Button>
+              </div>
+              <div v-if="cardMediaFilenames[cIdx] && !card.header_content" class="text-xs text-muted-foreground">
+                {{ cardMediaFilenames[cIdx] }}
+              </div>
+              <div v-if="card.header_content" class="flex items-center gap-2 text-xs text-green-200 light:text-green-800">
+                <Check class="h-3.5 w-3.5 text-green-600" />
+                {{ $t('templates.mediaUploadedSuccess', 'Media uploaded') }}
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <Label class="text-xs">{{ $t('templates.cardBodyContent', 'Card Body') }} <span class="text-muted-foreground font-normal">({{ $t('common.optional', 'optional') }})</span></Label>
+              <Textarea v-model="card.body_content" :rows="2" :maxlength="MAX_CARD_BODY_CHARS" :disabled="!canWrite || !isEditable" />
+              <p class="text-xs text-muted-foreground">{{ card.body_content?.length || 0 }} / {{ MAX_CARD_BODY_CHARS }}</p>
+            </div>
+
+            <div class="space-y-2">
+              <div class="flex items-center justify-between">
+                <Label class="text-xs">{{ $t('templates.buttons', 'Buttons') }} <span class="text-muted-foreground font-normal">({{ $t('templates.maxCardButtonsHint', 'up to 2, optional') }})</span></Label>
+                <Button
+                  v-if="canWrite && isEditable"
+                  type="button" variant="outline" size="xs" class="h-6 text-xs"
+                  @click="addCardButton(cIdx)"
+                  :disabled="card.buttons.length >= 2"
+                >
+                  <Plus class="h-3 w-3 mr-1" /> {{ $t('templates.addButton', 'Add') }}
+                </Button>
+              </div>
+              <div v-for="(button, bIdx) in card.buttons" :key="bIdx" class="border rounded-md p-2 space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-medium">{{ $t('templates.button', 'Button') }} {{ Number(bIdx) + 1 }}</span>
+                  <Button v-if="canWrite && isEditable" type="button" variant="ghost" size="sm" class="h-6 w-6 p-0" @click="removeCardButton(Number(cIdx), Number(bIdx))">
+                    <X class="h-3 w-3 text-destructive" />
+                  </Button>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div class="space-y-1">
+                    <Label class="text-xs">{{ $t('templates.buttonType', 'Type') }}</Label>
+                    <Select v-model="button.type" :disabled="!canWrite || !isEditable">
+                      <SelectTrigger class="h-8 text-xs"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem v-for="bt in carouselButtonTypes" :key="bt.value" :value="bt.value">
+                          {{ bt.label }}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-xs">{{ $t('templates.buttonText', 'Text') }}</Label>
+                    <Input v-model="button.text" class="h-8 text-xs" :disabled="!canWrite || !isEditable" />
+                  </div>
+                </div>
+                <div v-if="button.type === 'URL'" class="space-y-1">
+                  <Label class="text-xs">{{ $t('templates.buttonUrl', 'URL') }}</Label>
+                  <Input v-model="button.url" placeholder="https://example.com/{{1}}" class="h-8 text-xs" :disabled="!canWrite || !isEditable" />
+                  <div v-if="button.url && button.url.includes('{')" class="space-y-1 mt-1">
+                    <Label class="text-xs">{{ $t('templates.buttonUrlExample', 'URL Example') }}</Label>
+                    <Input v-model="button.example" placeholder="blue-elf" class="h-8 text-xs" :disabled="!canWrite || !isEditable" />
+                  </div>
+                </div>
+                <div v-if="button.type === 'PHONE_NUMBER'" class="space-y-1">
+                  <Label class="text-xs">{{ $t('templates.buttonPhoneNumber', 'Phone Number') }}</Label>
+                  <Input v-model="button.phone_number" placeholder="+1234567890" class="h-8 text-xs" :disabled="!canWrite || !isEditable" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <p v-if="carouselValidationError" class="text-xs text-destructive">{{ carouselValidationError }}</p>
+        </div>
+
+        <!-- Buttons (hidden for auth templates and carousels — carousel buttons live on each card) -->
+        <div v-if="!isAuthentication && !isCarousel" class="space-y-3">
           <div class="flex items-center justify-between">
             <Label class="text-xs">{{ $t('templates.buttons', 'Buttons') }} <span class="text-muted-foreground font-normal">({{ $t('templates.maxButtonsHint', 'up to 3, optional') }})</span></Label>
             <Button
@@ -1141,7 +1449,7 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div v-if="!isAuthentication" class="space-y-1.5">
+        <div v-if="!isAuthentication && !isCarousel" class="space-y-1.5">
           <Label class="text-xs">{{ $t('templates.footerContent', 'Footer Content') }}</Label>
           <Textarea
             v-model="form.footer_content"
@@ -1223,6 +1531,27 @@ onMounted(async () => {
             </div>
             <div class="p-3">
               <p class="text-sm whitespace-pre-wrap">{{ previewBody }}</p>
+            </div>
+            <div v-if="template.carousel_cards && template.carousel_cards.length > 0" class="pb-3 pl-3">
+              <div class="flex gap-2 overflow-x-auto">
+                <div
+                  v-for="(card, cIdx) in template.carousel_cards"
+                  :key="cIdx"
+                  class="shrink-0 w-40 rounded-lg border bg-gray-800 light:bg-gray-50 overflow-hidden"
+                >
+                  <div class="h-24 bg-gray-600 light:bg-gray-200 flex items-center justify-center">
+                    <span class="text-xs text-gray-400">{{ card.header_type }}</span>
+                  </div>
+                  <p v-if="card.body_content" class="text-xs p-2 whitespace-pre-wrap">{{ card.body_content }}</p>
+                  <div v-if="card.buttons && card.buttons.length > 0" class="border-t">
+                    <div v-for="(btn, bIdx) in card.buttons" :key="bIdx" class="border-b last:border-b-0">
+                      <button class="w-full py-1.5 text-xs text-blue-500 hover:bg-gray-600 light:hover:bg-gray-100">
+                        {{ btn.text || 'Button' }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
             <div v-if="template.footer_content" class="px-3 pb-3">
               <p class="text-xs text-gray-500">{{ template.footer_content }}</p>

@@ -17,6 +17,19 @@ type BulkMessageCampaign struct {
 	HeaderMediaFilename  string         `gorm:"type:text" json:"header_media_filename"`   // Original filename
 	HeaderMediaMimeType  string         `gorm:"type:text" json:"header_media_mime_type"`  // MIME type (image/jpeg, video/mp4, etc.)
 	HeaderMediaLocalPath string         `gorm:"type:text" json:"header_media_local_path"` // Local file path for preview
+	// Carousel card media: one uploaded media handle per card, shared by every
+	// recipient in the campaign. Element shape: {header_media_id,
+	// header_media_filename, header_media_mime_type, header_media_local_path}.
+	// Only used when Template.CarouselCards is non-empty.
+	CarouselCardMedia JSONBArray `gorm:"type:jsonb;default:'[]'" json:"carousel_card_media"`
+	// Carousel card button parameters: one entry per card, shared by every
+	// recipient in the campaign (same convention as CarouselCardMedia — a
+	// product URL/quick-reply payload is realistically the same for the
+	// whole campaign blast, not personalized per recipient). Element shape:
+	// {"<button_index>": "<value>"}, e.g. {"1": "blue-elf"} for a card whose
+	// second button (index 1) is a URL button with a {{1}} variable.
+	// Only used when Template.CarouselCards is non-empty.
+	CarouselButtonParams JSONBArray `gorm:"type:jsonb;default:'[]'" json:"carousel_button_params"`
 	Status               CampaignStatus `gorm:"size:20;default:'draft'" json:"status"`    // draft, queued, processing, completed, failed
 	TotalRecipients      int            `gorm:"default:0" json:"total_recipients"`
 	SentCount            int            `gorm:"default:0" json:"sent_count"`

@@ -1,17 +1,20 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/shridarpatil/whatomate/internal/models"
 	"github.com/shridarpatil/whatomate/internal/queue"
+	"github.com/shridarpatil/whatomate/internal/templateutil"
 	"github.com/shridarpatil/whatomate/internal/utils"
 	"github.com/shridarpatil/whatomate/internal/websocket"
 	"github.com/valyala/fasthttp"
@@ -27,31 +30,43 @@ type CampaignRequest struct {
 	TemplateID      string     `json:"template_id" validate:"required"`
 	HeaderMediaID   string     `json:"header_media_id"`
 	ScheduledAt     *time.Time `json:"scheduled_at"`
+	// CarouselCardMedia sets pre-uploaded per-card media directly (element
+	// shape: {header_media_id, header_media_filename, header_media_mime_type}).
+	// For uploading a fresh file per card, use POST
+	// /campaigns/{id}/card-media/{card} (UploadCampaignCardMedia) instead —
+	// same pattern as the single header_media_id vs. UploadCampaignMedia.
+	CarouselCardMedia []any `json:"carousel_card_media"`
+	// CarouselButtonParams sets, per card, the values for any card buttons
+	// that carry a variable (e.g. a URL button's {{1}}), shared by every
+	// recipient in the campaign. Element shape: {"<button_index>": "<value>"}.
+	CarouselButtonParams []any `json:"carousel_button_params"`
 }
 
 // CampaignResponse represents campaign in API responses
 type CampaignResponse struct {
-	ID                  uuid.UUID             `json:"id"`
-	Name                string                `json:"name"`
-	WhatsAppAccount     string                `json:"whatsapp_account"`
-	TemplateID          uuid.UUID             `json:"template_id"`
-	TemplateName        string                `json:"template_name,omitempty"`
-	HeaderMediaID       string                `json:"header_media_id,omitempty"`
-	HeaderMediaFilename string                `json:"header_media_filename,omitempty"`
-	HeaderMediaMimeType string                `json:"header_media_mime_type,omitempty"`
-	Status              models.CampaignStatus `json:"status"`
-	TotalRecipients     int                   `json:"total_recipients"`
-	SentCount           int                   `json:"sent_count"`
-	DeliveredCount      int                   `json:"delivered_count"`
-	ReadCount           int                   `json:"read_count"`
-	FailedCount         int                   `json:"failed_count"`
-	ScheduledAt         *time.Time            `json:"scheduled_at,omitempty"`
-	StartedAt           *time.Time            `json:"started_at,omitempty"`
-	CompletedAt         *time.Time            `json:"completed_at,omitempty"`
-	CreatedByName       string                `json:"created_by_name,omitempty"`
-	UpdatedByName       string                `json:"updated_by_name,omitempty"`
-	CreatedAt           time.Time             `json:"created_at"`
-	UpdatedAt           time.Time             `json:"updated_at"`
+	ID                   uuid.UUID             `json:"id"`
+	Name                 string                `json:"name"`
+	WhatsAppAccount      string                `json:"whatsapp_account"`
+	TemplateID           uuid.UUID             `json:"template_id"`
+	TemplateName         string                `json:"template_name,omitempty"`
+	HeaderMediaID        string                `json:"header_media_id,omitempty"`
+	HeaderMediaFilename  string                `json:"header_media_filename,omitempty"`
+	HeaderMediaMimeType  string                `json:"header_media_mime_type,omitempty"`
+	CarouselCardMedia    []any                 `json:"carousel_card_media,omitempty"`
+	CarouselButtonParams []any                 `json:"carousel_button_params,omitempty"`
+	Status               models.CampaignStatus `json:"status"`
+	TotalRecipients      int                   `json:"total_recipients"`
+	SentCount            int                   `json:"sent_count"`
+	DeliveredCount       int                   `json:"delivered_count"`
+	ReadCount            int                   `json:"read_count"`
+	FailedCount          int                   `json:"failed_count"`
+	ScheduledAt          *time.Time            `json:"scheduled_at,omitempty"`
+	StartedAt            *time.Time            `json:"started_at,omitempty"`
+	CompletedAt          *time.Time            `json:"completed_at,omitempty"`
+	CreatedByName        string                `json:"created_by_name,omitempty"`
+	UpdatedByName        string                `json:"updated_by_name,omitempty"`
+	CreatedAt            time.Time             `json:"created_at"`
+	UpdatedAt            time.Time             `json:"updated_at"`
 }
 
 // RecipientRequest represents recipient import request
@@ -115,24 +130,26 @@ func (a *App) ListCampaigns(r *fastglue.Request) error {
 	response := make([]CampaignResponse, len(campaigns))
 	for i, c := range campaigns {
 		response[i] = CampaignResponse{
-			ID:                  c.ID,
-			Name:                c.Name,
-			WhatsAppAccount:     c.WhatsAppAccount,
-			TemplateID:          c.TemplateID,
-			HeaderMediaID:       c.HeaderMediaID,
-			HeaderMediaFilename: c.HeaderMediaFilename,
-			HeaderMediaMimeType: c.HeaderMediaMimeType,
-			Status:              c.Status,
-			TotalRecipients:     c.TotalRecipients,
-			SentCount:           c.SentCount,
-			DeliveredCount:      c.DeliveredCount,
-			ReadCount:           c.ReadCount,
-			FailedCount:         c.FailedCount,
-			ScheduledAt:         c.ScheduledAt,
-			StartedAt:           c.StartedAt,
-			CompletedAt:         c.CompletedAt,
-			CreatedAt:           c.CreatedAt,
-			UpdatedAt:           c.UpdatedAt,
+			ID:                   c.ID,
+			Name:                 c.Name,
+			WhatsAppAccount:      c.WhatsAppAccount,
+			TemplateID:           c.TemplateID,
+			HeaderMediaID:        c.HeaderMediaID,
+			HeaderMediaFilename:  c.HeaderMediaFilename,
+			HeaderMediaMimeType:  c.HeaderMediaMimeType,
+			CarouselCardMedia:    convertFromJSONBArray(c.CarouselCardMedia),
+			CarouselButtonParams: convertFromJSONBArray(c.CarouselButtonParams),
+			Status:               c.Status,
+			TotalRecipients:      c.TotalRecipients,
+			SentCount:            c.SentCount,
+			DeliveredCount:       c.DeliveredCount,
+			ReadCount:            c.ReadCount,
+			FailedCount:          c.FailedCount,
+			ScheduledAt:          c.ScheduledAt,
+			StartedAt:            c.StartedAt,
+			CompletedAt:          c.CompletedAt,
+			CreatedAt:            c.CreatedAt,
+			UpdatedAt:            c.UpdatedAt,
 		}
 		if c.Template != nil {
 			response[i].TemplateName = c.Template.Name
@@ -171,15 +188,17 @@ func (a *App) CreateCampaign(r *fastglue.Request) error {
 	}
 
 	campaign := models.BulkMessageCampaign{
-		OrganizationID:  orgID,
-		WhatsAppAccount: req.WhatsAppAccount,
-		Name:            req.Name,
-		TemplateID:      templateID,
-		HeaderMediaID:   req.HeaderMediaID,
-		Status:          models.CampaignStatusDraft,
-		ScheduledAt:     req.ScheduledAt,
-		CreatedBy:       userID,
-		UpdatedByID:     &userID,
+		OrganizationID:       orgID,
+		WhatsAppAccount:      req.WhatsAppAccount,
+		Name:                 req.Name,
+		TemplateID:           templateID,
+		HeaderMediaID:        req.HeaderMediaID,
+		CarouselCardMedia:    convertToJSONBArray(req.CarouselCardMedia),
+		CarouselButtonParams: convertToJSONBArray(req.CarouselButtonParams),
+		Status:               models.CampaignStatusDraft,
+		ScheduledAt:          req.ScheduledAt,
+		CreatedBy:            userID,
+		UpdatedByID:          &userID,
 	}
 
 	if err := a.DB.Create(&campaign).Error; err != nil {
@@ -193,23 +212,25 @@ func (a *App) CreateCampaign(r *fastglue.Request) error {
 	a.Log.Info("Campaign created", "campaign_id", campaign.ID, "name", campaign.Name)
 
 	return r.SendEnvelope(CampaignResponse{
-		ID:                  campaign.ID,
-		Name:                campaign.Name,
-		WhatsAppAccount:     campaign.WhatsAppAccount,
-		TemplateID:          campaign.TemplateID,
-		TemplateName:        template.Name,
-		HeaderMediaID:       campaign.HeaderMediaID,
-		HeaderMediaFilename: campaign.HeaderMediaFilename,
-		HeaderMediaMimeType: campaign.HeaderMediaMimeType,
-		Status:              campaign.Status,
-		TotalRecipients:     campaign.TotalRecipients,
-		SentCount:           campaign.SentCount,
-		DeliveredCount:      campaign.DeliveredCount,
-		ReadCount:           campaign.ReadCount,
-		FailedCount:         campaign.FailedCount,
-		ScheduledAt:         campaign.ScheduledAt,
-		CreatedAt:           campaign.CreatedAt,
-		UpdatedAt:           campaign.UpdatedAt,
+		ID:                   campaign.ID,
+		Name:                 campaign.Name,
+		WhatsAppAccount:      campaign.WhatsAppAccount,
+		TemplateID:           campaign.TemplateID,
+		TemplateName:         template.Name,
+		HeaderMediaID:        campaign.HeaderMediaID,
+		HeaderMediaFilename:  campaign.HeaderMediaFilename,
+		HeaderMediaMimeType:  campaign.HeaderMediaMimeType,
+		CarouselCardMedia:    convertFromJSONBArray(campaign.CarouselCardMedia),
+		CarouselButtonParams: convertFromJSONBArray(campaign.CarouselButtonParams),
+		Status:               campaign.Status,
+		TotalRecipients:      campaign.TotalRecipients,
+		SentCount:            campaign.SentCount,
+		DeliveredCount:       campaign.DeliveredCount,
+		ReadCount:            campaign.ReadCount,
+		FailedCount:          campaign.FailedCount,
+		ScheduledAt:          campaign.ScheduledAt,
+		CreatedAt:            campaign.CreatedAt,
+		UpdatedAt:            campaign.UpdatedAt,
 	})
 }
 
@@ -235,24 +256,26 @@ func (a *App) GetCampaign(r *fastglue.Request) error {
 	}
 
 	response := CampaignResponse{
-		ID:                  campaign.ID,
-		Name:                campaign.Name,
-		WhatsAppAccount:     campaign.WhatsAppAccount,
-		TemplateID:          campaign.TemplateID,
-		HeaderMediaID:       campaign.HeaderMediaID,
-		HeaderMediaFilename: campaign.HeaderMediaFilename,
-		HeaderMediaMimeType: campaign.HeaderMediaMimeType,
-		Status:              campaign.Status,
-		TotalRecipients:     campaign.TotalRecipients,
-		SentCount:           campaign.SentCount,
-		DeliveredCount:      campaign.DeliveredCount,
-		ReadCount:           campaign.ReadCount,
-		FailedCount:         campaign.FailedCount,
-		ScheduledAt:         campaign.ScheduledAt,
-		StartedAt:           campaign.StartedAt,
-		CompletedAt:         campaign.CompletedAt,
-		CreatedAt:           campaign.CreatedAt,
-		UpdatedAt:           campaign.UpdatedAt,
+		ID:                   campaign.ID,
+		Name:                 campaign.Name,
+		WhatsAppAccount:      campaign.WhatsAppAccount,
+		TemplateID:           campaign.TemplateID,
+		HeaderMediaID:        campaign.HeaderMediaID,
+		HeaderMediaFilename:  campaign.HeaderMediaFilename,
+		HeaderMediaMimeType:  campaign.HeaderMediaMimeType,
+		CarouselCardMedia:    convertFromJSONBArray(campaign.CarouselCardMedia),
+		CarouselButtonParams: convertFromJSONBArray(campaign.CarouselButtonParams),
+		Status:               campaign.Status,
+		TotalRecipients:      campaign.TotalRecipients,
+		SentCount:            campaign.SentCount,
+		DeliveredCount:       campaign.DeliveredCount,
+		ReadCount:            campaign.ReadCount,
+		FailedCount:          campaign.FailedCount,
+		ScheduledAt:          campaign.ScheduledAt,
+		StartedAt:            campaign.StartedAt,
+		CompletedAt:          campaign.CompletedAt,
+		CreatedAt:            campaign.CreatedAt,
+		UpdatedAt:            campaign.UpdatedAt,
 	}
 	if campaign.Template != nil {
 		response.TemplateName = campaign.Template.Name
@@ -315,6 +338,10 @@ func (a *App) UpdateCampaign(r *fastglue.Request) error {
 		updates["whats_app_account"] = req.WhatsAppAccount
 	}
 
+	if req.CarouselButtonParams != nil {
+		updates["carousel_button_params"] = convertToJSONBArray(req.CarouselButtonParams)
+	}
+
 	if err := a.DB.Model(campaign).Updates(updates).Error; err != nil {
 		a.Log.Error("Failed to update campaign", "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update campaign", nil, "")
@@ -327,22 +354,24 @@ func (a *App) UpdateCampaign(r *fastglue.Request) error {
 		"campaign", campaign.ID, models.AuditActionUpdated, &oldCampaign, campaign)
 
 	response := CampaignResponse{
-		ID:                  campaign.ID,
-		Name:                campaign.Name,
-		WhatsAppAccount:     campaign.WhatsAppAccount,
-		TemplateID:          campaign.TemplateID,
-		HeaderMediaID:       campaign.HeaderMediaID,
-		HeaderMediaFilename: campaign.HeaderMediaFilename,
-		HeaderMediaMimeType: campaign.HeaderMediaMimeType,
-		Status:              campaign.Status,
-		TotalRecipients:     campaign.TotalRecipients,
-		SentCount:           campaign.SentCount,
-		DeliveredCount:      campaign.DeliveredCount,
-		ReadCount:           campaign.ReadCount,
-		FailedCount:         campaign.FailedCount,
-		ScheduledAt:         campaign.ScheduledAt,
-		CreatedAt:           campaign.CreatedAt,
-		UpdatedAt:           campaign.UpdatedAt,
+		ID:                   campaign.ID,
+		Name:                 campaign.Name,
+		WhatsAppAccount:      campaign.WhatsAppAccount,
+		TemplateID:           campaign.TemplateID,
+		HeaderMediaID:        campaign.HeaderMediaID,
+		HeaderMediaFilename:  campaign.HeaderMediaFilename,
+		HeaderMediaMimeType:  campaign.HeaderMediaMimeType,
+		CarouselCardMedia:    convertFromJSONBArray(campaign.CarouselCardMedia),
+		CarouselButtonParams: convertFromJSONBArray(campaign.CarouselButtonParams),
+		Status:               campaign.Status,
+		TotalRecipients:      campaign.TotalRecipients,
+		SentCount:            campaign.SentCount,
+		DeliveredCount:       campaign.DeliveredCount,
+		ReadCount:            campaign.ReadCount,
+		FailedCount:          campaign.FailedCount,
+		ScheduledAt:          campaign.ScheduledAt,
+		CreatedAt:            campaign.CreatedAt,
+		UpdatedAt:            campaign.UpdatedAt,
 	}
 	if campaign.Template != nil {
 		response.TemplateName = campaign.Template.Name
@@ -936,34 +965,221 @@ func (a *App) UploadCampaignMedia(r *fastglue.Request) error {
 	})
 }
 
-// saveCampaignMedia saves uploaded media locally for preview
+// saveCampaignMedia saves uploaded media for preview to S3 or local storage.
 func (a *App) saveCampaignMedia(campaignID string, data []byte, mimeType string) (string, error) {
-	// Determine file extension
 	ext := getExtensionFromMimeType(mimeType)
 	if ext == "" {
 		ext = ".bin"
 	}
+	return a.saveMediaData(context.Background(), data, mimeType, "campaigns", campaignID+ext)
+}
 
-	// Create campaigns media directory
-	subdir := "campaigns"
-	if err := a.ensureMediaDir(subdir); err != nil {
-		return "", fmt.Errorf("failed to create media directory: %w", err)
+// UploadCampaignCardMedia uploads media for one card of a carousel campaign's
+// template (Media Card Carousel). Mirrors UploadCampaignMedia but targets a
+// single card index within CarouselCardMedia instead of the single header.
+func (a *App) UploadCampaignCardMedia(r *fastglue.Request) error {
+	orgID, err := a.getOrgID(r)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusUnauthorized, "Unauthorized", nil, "")
 	}
 
-	// Generate filename using campaign ID
-	filename := campaignID + ext
-	filePath := filepath.Join(a.getMediaStoragePath(), subdir, filename)
-
-	// Save file
-	if err := os.WriteFile(filePath, data, 0644); err != nil {
-		return "", fmt.Errorf("failed to save media file: %w", err)
+	campaignUUID, err := parsePathUUID(r, "id", "campaign")
+	if err != nil {
+		return nil
 	}
 
-	// Return relative path for storage
-	relativePath := filepath.Join(subdir, filename)
-	a.Log.Info("Campaign media saved locally", "path", relativePath, "size", len(data))
+	cardIndex, err := parsePathCardIndex(r)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Invalid card index", nil, "")
+	}
 
-	return relativePath, nil
+	var campaign models.BulkMessageCampaign
+	if err := a.DB.Where("id = ? AND organization_id = ?", campaignUUID, orgID).
+		Preload("Template").
+		First(&campaign).Error; err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "Campaign not found", nil, "")
+	}
+
+	if campaign.Status != models.CampaignStatusDraft {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Can only upload media for draft campaigns", nil, "")
+	}
+
+	if campaign.Template == nil || len(campaign.Template.CarouselCards) == 0 {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Template is not a carousel template", nil, "")
+	}
+	if cardIndex >= len(campaign.Template.CarouselCards) {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, fmt.Sprintf("Card index %d is out of range (template has %d cards)", cardIndex, len(campaign.Template.CarouselCards)), nil, "")
+	}
+
+	account, err := a.resolveWhatsAppAccount(orgID, campaign.WhatsAppAccount)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "WhatsApp account not found", nil, "")
+	}
+
+	form, err := r.RequestCtx.MultipartForm()
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Invalid multipart form", nil, "")
+	}
+	files := form.File["file"]
+	if len(files) == 0 {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "No file provided", nil, "")
+	}
+
+	fileHeader := files[0]
+	file, err := fileHeader.Open()
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Failed to open file", nil, "")
+	}
+	defer func() { _ = file.Close() }()
+
+	const maxMediaSize = 16 << 20 // 16MB
+	data, err := io.ReadAll(io.LimitReader(file, maxMediaSize+1))
+	if err != nil {
+		a.Log.Error("Failed to read file", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to read file", nil, "")
+	}
+	if len(data) > maxMediaSize {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "File too large. Maximum size is 16MB", nil, "")
+	}
+
+	mimeType := fileHeader.Header.Get("Content-Type")
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	allowedMIME := map[string]bool{"image/jpeg": true, "image/png": true, "image/webp": true, "video/mp4": true, "video/3gpp": true}
+	if !allowedMIME[mimeType] {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Unsupported file type for a carousel card (must be image or video): "+mimeType, nil, "")
+	}
+
+	waAccount := a.toWhatsAppAccount(account)
+	mediaID, err := a.WhatsApp.UploadMedia(r.RequestCtx, waAccount, data, mimeType, fileHeader.Filename)
+	if err != nil {
+		a.Log.Error("Failed to upload card media to WhatsApp", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to upload media to WhatsApp", nil, "")
+	}
+
+	localPath, err := a.saveCampaignMedia(fmt.Sprintf("%s-card%d", campaignUUID.String(), cardIndex), data, mimeType)
+	if err != nil {
+		a.Log.Error("Failed to save card media locally", "error", err)
+	}
+
+	// Read-modify-write the CarouselCardMedia array (it's a single jsonb
+	// column, so a per-index update isn't a simple SQL patch).
+	cardMedia := convertFromJSONBArray(campaign.CarouselCardMedia)
+	for len(cardMedia) <= cardIndex {
+		cardMedia = append(cardMedia, map[string]any{})
+	}
+	cardMedia[cardIndex] = map[string]any{
+		"header_media_id":         mediaID,
+		"header_media_filename":   sanitizeFilename(fileHeader.Filename),
+		"header_media_mime_type":  mimeType,
+		"header_media_local_path": localPath,
+	}
+	if err := a.DB.Model(&campaign).Update("carousel_card_media", convertToJSONBArray(cardMedia)).Error; err != nil {
+		a.Log.Error("Failed to update campaign with card media info", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to save media info", nil, "")
+	}
+
+	a.Log.Info("Campaign card media uploaded", "campaign_id", campaignUUID, "card", cardIndex, "media_id", mediaID)
+
+	return r.SendEnvelope(map[string]any{
+		"card_index": cardIndex,
+		"media_id":   mediaID,
+		"filename":   fileHeader.Filename,
+		"mime_type":  mimeType,
+		"local_path": localPath,
+		"message":    "Card media uploaded successfully",
+	})
+}
+
+// parsePathCardIndex extracts and validates the "card" path parameter as a
+// non-negative index (0-9, matching Meta's 2-10 card carousel limit).
+func parsePathCardIndex(r *fastglue.Request) (int, error) {
+	raw, _ := r.RequestCtx.UserValue("card").(string)
+	idx, err := strconv.Atoi(raw)
+	if err != nil || idx < 0 || idx >= templateutil.MaxCarouselCards {
+		return 0, fmt.Errorf("invalid card index")
+	}
+	return idx, nil
+}
+
+// ServeCampaignCardMedia serves a carousel campaign card's media file for preview
+func (a *App) ServeCampaignCardMedia(r *fastglue.Request) error {
+	orgID, err := a.getOrgID(r)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusUnauthorized, "Unauthorized", nil, "")
+	}
+
+	campaignUUID, err := parsePathUUID(r, "id", "campaign")
+	if err != nil {
+		return nil
+	}
+	cardIndex, err := parsePathCardIndex(r)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Invalid card index", nil, "")
+	}
+
+	campaign, err := findByIDAndOrg[models.BulkMessageCampaign](a.DB, r, campaignUUID, orgID, "Campaign")
+	if err != nil {
+		return nil
+	}
+
+	cardMedia := convertFromJSONBArray(campaign.CarouselCardMedia)
+	if cardIndex >= len(cardMedia) {
+		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "No media found for this card", nil, "")
+	}
+	entry, _ := cardMedia[cardIndex].(map[string]any)
+	localPath, _ := entry["header_media_local_path"].(string)
+	mimeType, _ := entry["header_media_mime_type"].(string)
+	if localPath == "" {
+		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "No media found for this card", nil, "")
+	}
+
+	if a.Config.Storage.Type == "s3" && a.S3Client != nil {
+		s3Key := "media/" + filepath.ToSlash(localPath)
+		presignedURL, err := a.S3Client.GetPresignedURL(r.RequestCtx, s3Key, 15*time.Minute)
+		if err != nil {
+			a.Log.Error("Failed to generate presigned URL", "key", s3Key, "error", err)
+			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to generate media URL", nil, "")
+		}
+		r.RequestCtx.Redirect(presignedURL, fasthttp.StatusFound)
+		return nil
+	}
+
+	filePath := filepath.Clean(localPath)
+	baseDir, err := filepath.Abs(a.getMediaStoragePath())
+	if err != nil {
+		a.Log.Error("Storage configuration error", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Storage configuration error", nil, "")
+	}
+	fullPath, err := filepath.Abs(filepath.Join(baseDir, filePath))
+	if err != nil || !strings.HasPrefix(fullPath, baseDir+string(os.PathSeparator)) {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Invalid file path", nil, "")
+	}
+
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "File not found", nil, "")
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Invalid file path", nil, "")
+	}
+
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		a.Log.Error("Failed to read card media file", "path", fullPath, "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to read file", nil, "")
+	}
+
+	contentType := mimeType
+	if contentType == "" {
+		contentType = getMimeTypeFromExtension(strings.ToLower(filepath.Ext(filePath)))
+	}
+
+	r.RequestCtx.Response.Header.Set("Content-Type", contentType)
+	r.RequestCtx.Response.Header.Set("Cache-Control", "private, max-age=3600")
+	r.RequestCtx.SetBody(data)
+	return nil
 }
 
 // ServeCampaignMedia serves campaign media files for preview
@@ -989,6 +1205,18 @@ func (a *App) ServeCampaignMedia(r *fastglue.Request) error {
 	// Check if campaign has media
 	if campaign.HeaderMediaLocalPath == "" {
 		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "No media found", nil, "")
+	}
+
+	// If using S3 storage, redirect to presigned URL
+	if a.Config.Storage.Type == "s3" && a.S3Client != nil {
+		s3Key := "media/" + filepath.ToSlash(campaign.HeaderMediaLocalPath)
+		presignedURL, err := a.S3Client.GetPresignedURL(r.RequestCtx, s3Key, 15*time.Minute)
+		if err != nil {
+			a.Log.Error("Failed to generate presigned URL", "key", s3Key, "error", err)
+			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to generate media URL", nil, "")
+		}
+		r.RequestCtx.Redirect(presignedURL, fasthttp.StatusFound)
+		return nil
 	}
 
 	// Security: prevent directory traversal and symlink attacks

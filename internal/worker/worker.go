@@ -116,7 +116,7 @@ func (w *Worker) HandleRecipientJob(ctx context.Context, job *queue.RecipientJob
 	}
 
 	// Send template message
-	waMessageID, err := w.sendTemplateMessage(ctx, &account, campaign.Template, recipient, campaign.HeaderMediaID, campaign.HeaderMediaFilename)
+	waMessageID, err := w.sendTemplateMessage(ctx, &account, campaign.Template, recipient, campaign.HeaderMediaID, campaign.HeaderMediaFilename, campaign.CarouselCardMedia, campaign.CarouselButtonParams)
 
 	// Create Message record
 	message := models.Message{
@@ -252,7 +252,7 @@ func (w *Worker) checkCampaignCompletion(ctx context.Context, campaignID, organi
 }
 
 // sendTemplateMessage sends a template message via WhatsApp Cloud API
-func (w *Worker) sendTemplateMessage(ctx context.Context, account *models.WhatsAppAccount, template *models.Template, recipient *models.BulkMessageRecipient, campaignHeaderMediaID, campaignHeaderMediaFilename string) (string, error) {
+func (w *Worker) sendTemplateMessage(ctx context.Context, account *models.WhatsAppAccount, template *models.Template, recipient *models.BulkMessageRecipient, campaignHeaderMediaID, campaignHeaderMediaFilename string, campaignCarouselCardMedia []any, campaignCarouselButtonParams []any) (string, error) {
 	waAccount := account.ToWAAccount()
 
 	// Resolve body parameters into a map for BuildTemplateComponents
@@ -296,6 +296,64 @@ func (w *Worker) sendTemplateMessage(ctx context.Context, account *models.WhatsA
 	// Add auto-generated button components (Flow needs flow_token)
 	flowComponents := whatsapp.AutoButtonComponents(template.Buttons)
 	components = append(components, flowComponents...)
+
+	// Media Card Carousel templates: card media and button parameters are
+	// static per campaign (uploaded/set once, shared by every recipient),
+	// but each card's body variables can still be personalized per
+	// recipient via the "card{index}_{paramName}" key convention.
+	if len(template.CarouselCards) > 0 {
+		cardMedia := make([]whatsapp.CardSendMedia, len(template.CarouselCards))
+		cardBodyParams := make([]map[string]string, len(template.CarouselCards))
+		cardButtonParams := make([]map[string]string, len(template.CarouselCards))
+		for i, raw := range template.CarouselCards {
+			cardDef, _ := raw.(map[string]any)
+			if cardDef == nil {
+				return "", fmt.Errorf("card %d has invalid stored data", i+1)
+			}
+			cardHeaderType, _ := cardDef["header_type"].(string)
+
+			var mediaID string
+			if i < len(campaignCarouselCardMedia) {
+				if mediaDef, ok := campaignCarouselCardMedia[i].(map[string]any); ok {
+					mediaID, _ = mediaDef["header_media_id"].(string)
+				}
+			}
+			if mediaID == "" {
+				return "", fmt.Errorf("card %d has no media uploaded for this campaign", i+1)
+			}
+			cardMedia[i] = whatsapp.CardSendMedia{Type: cardHeaderType, ID: mediaID}
+
+			if cardBodyContent, _ := cardDef["body_content"].(string); cardBodyContent != "" {
+				resolvedCardParams := templateutil.ResolveCarouselCardParams(cardBodyContent, i, recipient.TemplateParams)
+				cardParamNames := templateutil.ExtParamNames(cardBodyContent)
+				params := make(map[string]string, len(cardParamNames))
+				for j, name := range cardParamNames {
+					if j < len(resolvedCardParams) {
+						params[name] = resolvedCardParams[j]
+					}
+				}
+				cardBodyParams[i] = params
+			}
+
+			if i < len(campaignCarouselButtonParams) {
+				if btnParams, ok := campaignCarouselButtonParams[i].(map[string]any); ok {
+					params := make(map[string]string, len(btnParams))
+					for idx, v := range btnParams {
+						params[idx] = fmt.Sprintf("%v", v)
+					}
+					cardButtonParams[i] = params
+				}
+			}
+		}
+
+		carouselComponent, err := whatsapp.BuildCarouselComponent(template.CarouselCards, cardMedia, cardBodyParams, cardButtonParams)
+		if err != nil {
+			return "", fmt.Errorf("failed to build carousel component: %w", err)
+		}
+		if carouselComponent != nil {
+			components = append(components, carouselComponent)
+		}
+	}
 
 	rcpt := whatsapp.Recipient{Phone: recipient.PhoneNumber}
 	return w.WhatsApp.SendTemplateMessage(ctx, waAccount, rcpt, template.Name, template.Language, components)

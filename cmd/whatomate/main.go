@@ -209,15 +209,15 @@ func runServer(args []string) {
 		HTTPClient: httpClient,
 	}
 
-	// Initialize S3 client for call recordings (optional)
+	// Initialize S3 client when storage type is s3 or call recordings need it
 	var s3Client *storage.S3Client
-	if cfg.Calling.RecordingEnabled && cfg.Storage.S3Bucket != "" {
+	if cfg.Storage.Type == "s3" || (cfg.Calling.RecordingEnabled && cfg.Storage.S3Bucket != "") {
 		var err error
 		s3Client, err = storage.NewS3Client(&cfg.Storage)
 		if err != nil {
-			lo.Warn("Failed to initialize S3 client for recordings, recording disabled", "error", err)
+			lo.Warn("Failed to initialize S3 client", "error", err)
 		} else {
-			lo.Info("S3 client initialized for call recordings", "bucket", cfg.Storage.S3Bucket)
+			lo.Info("S3 client initialized", "bucket", cfg.Storage.S3Bucket)
 		}
 	}
 
@@ -700,6 +700,8 @@ func setupRoutes(g *fastglue.Fastglue, app *handlers.App, lo logf.Logger, basePa
 	g.DELETE("/api/campaigns/{id}/recipients/{recipientId}", app.DeleteCampaignRecipient)
 	g.POST("/api/campaigns/{id}/media", app.UploadCampaignMedia)
 	g.GET("/api/campaigns/{id}/media", app.ServeCampaignMedia)
+	g.POST("/api/campaigns/{id}/card-media/{card}", app.UploadCampaignCardMedia)
+	g.GET("/api/campaigns/{id}/card-media/{card}", app.ServeCampaignCardMedia)
 
 	// Chatbot Settings
 	g.GET("/api/chatbot/settings", app.GetChatbotSettings)
