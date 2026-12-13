@@ -200,7 +200,22 @@ func (a *App) ServeMedia(r *fastglue.Request) error {
 	// If using S3 storage, redirect to a presigned URL
 	if a.Config.Storage.Type == "s3" && a.S3Client != nil {
 		s3Key := "media/" + filepath.ToSlash(message.MediaURL)
-		presignedURL, err := a.S3Client.GetPresignedURL(r.RequestCtx, s3Key, 15*time.Minute)
+
+		// Videos are removed from the bucket by a lifecycle rule after a while.
+		// Tell the client the video has expired instead of redirecting it to a
+		// URL that 404s. Images skip this check (no extra request per image).
+		if isVideoMessage(message) {
+			checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			exists, err := a.S3Client.Exists(checkCtx, s3Key)
+			cancel()
+			if err != nil {
+				a.Log.Warn("Could not check media in storage, serving anyway", "key", s3Key, "error", err)
+			} else if !exists {
+				return r.SendErrorEnvelope(fasthttp.StatusGone, "Media expired", nil, "media_expired")
+			}
+		}
+
+		presignedURL, err := a.S3Client.GetPresignedURL(context.Background(), s3Key, 15*time.Minute)
 		if err != nil {
 			a.Log.Error("Failed to generate presigned URL", "key", s3Key, "error", err)
 			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to generate media URL", nil, "")
@@ -282,4 +297,10 @@ func (a *App) ServeMedia(r *fastglue.Request) error {
 	r.RequestCtx.SetBody(data)
 
 	return nil
+}
+
+// isVideoMessage reports whether the message's stored media is a video
+// (a video message, or a template whose header media is a video).
+func isVideoMessage(m *models.Message) bool {
+	return m.MessageType == models.MessageTypeVideo || strings.HasPrefix(m.MediaMimeType, "video/")
 }

@@ -1632,6 +1632,23 @@ function handleMediaError(event: Event, mediaType: string) {
   console.error(`Failed to load ${mediaType}:`, event)
 }
 
+// Videos are removed from storage after a while (R2 lifecycle rule). When a
+// video fails to load, ask the server why: 410 means it expired, anything else
+// is a load failure. redirect: 'manual' so an existing video is not downloaded.
+const videoStatus = ref<Record<string, 'expired' | 'error'>>({})
+
+async function handleVideoError(message: Message) {
+  if (videoStatus.value[message.id]) return
+  let status: 'expired' | 'error' = 'error'
+  try {
+    const res = await fetch(getMediaUrl(message), { redirect: 'manual', credentials: 'same-origin' })
+    if (res.status === 410) status = 'expired'
+  } catch {
+    // network failure: keep the generic message
+  }
+  videoStatus.value = { ...videoStatus.value, [message.id]: status }
+}
+
 // File upload functions
 function openFilePicker() {
   fileInputRef.value?.click()
@@ -2184,11 +2201,19 @@ async function sendMediaMessage() {
                         @click="openMediaPreview(message)"
                         @error="handleImageError($event)"
                       />
+                      <div v-else-if="message.media_mime_type?.startsWith('video/') && videoStatus[message.id]" class="card align-center" data-media-unavailable>
+                        <small class="text-light">
+                          {{ videoStatus[message.id] === 'expired'
+                            ? $t('chat.videoExpired', 'This video has expired and is no longer stored')
+                            : $t('chat.videoUnavailable', "This video couldn't be loaded") }}
+                        </small>
+                      </div>
                       <video
                         v-else-if="message.media_mime_type?.startsWith('video/')"
                         :src="getMediaUrl(message)"
                         controls
                         class="media-preview"
+                        @error="handleVideoError(message)"
                       />
                       <button
                         v-else-if="isPreviewableDocument(message)"
@@ -2229,11 +2254,19 @@ async function sendMediaMessage() {
                     </div>
                     <!-- Video message -->
                     <div v-else-if="message.message_type === 'video' && message.media_url" class="mb-2">
+                      <div v-if="videoStatus[message.id]" class="card align-center" data-media-unavailable>
+                        <small class="text-light">
+                          {{ videoStatus[message.id] === 'expired'
+                            ? $t('chat.videoExpired', 'This video has expired and is no longer stored')
+                            : $t('chat.videoUnavailable', "This video couldn't be loaded") }}
+                        </small>
+                      </div>
                       <video
+                        v-else
                         :src="getMediaUrl(message)"
                         controls
                         class="media-preview"
-                        @error="handleMediaError($event, 'video')"
+                        @error="handleVideoError(message)"
                       />
                     </div>
                     <!-- Audio message -->

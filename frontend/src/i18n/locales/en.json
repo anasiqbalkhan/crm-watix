@@ -474,6 +474,8 @@
     "clickToUpload": "Click to upload file",
     "urlButtonParam": "URL Button \"{button}\" - dynamic value",
     "urlButtonParamPlaceholder": "Enter dynamic URL value",
+    "videoExpired": "This video has expired and is no longer stored",
+    "videoUnavailable": "This video couldn't be loaded",
     "preview": "Preview",
     "serviceWindowExpired": "The 24-hour messaging window has expired. Only template messages can be sent until the customer replies.",
     "sendTemplateAction": "Send template",

@@ -2,6 +2,8 @@ package storage_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -82,4 +84,37 @@ func TestNewS3Client_CustomEndpoint_UsedForPresignedURLs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, url, "https://acct123.r2.cloudflarestorage.com/watix-media/media/images/a.jpg")
 	assert.NotContains(t, url, "amazonaws.com")
+}
+
+// Exists talks to the configured endpoint, so a fake S3 server can stand in
+// for R2 and report found / not found / broken.
+func newExistsTestClient(t *testing.T, status int) *storage.S3Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodHead, r.Method)
+		assert.Equal(t, "/bucket/media/videos/a.mp4", r.URL.Path)
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := storage.NewS3Client(&config.StorageConfig{
+		S3Bucket: "bucket", S3Region: "auto", S3Key: "k", S3Secret: "s", S3Endpoint: srv.URL,
+	})
+	require.NoError(t, err)
+	return c
+}
+
+func TestS3Client_Exists(t *testing.T) {
+	ctx := context.Background()
+
+	exists, err := newExistsTestClient(t, http.StatusOK).Exists(ctx, "media/videos/a.mp4")
+	require.NoError(t, err)
+	assert.True(t, exists, "200 means the object is there")
+
+	exists, err = newExistsTestClient(t, http.StatusNotFound).Exists(ctx, "media/videos/a.mp4")
+	require.NoError(t, err)
+	assert.False(t, exists, "404 means the object was removed (e.g. lifecycle rule)")
+
+	exists, err = newExistsTestClient(t, http.StatusForbidden).Exists(ctx, "media/videos/a.mp4")
+	assert.Error(t, err, "other failures are reported, not treated as missing")
+	assert.True(t, exists, "callers fail open on errors")
 }

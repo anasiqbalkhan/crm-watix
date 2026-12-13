@@ -1,6 +1,8 @@
 package handlers_test
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +11,7 @@ import (
 	"github.com/shridarpatil/whatomate/internal/config"
 	"github.com/shridarpatil/whatomate/internal/handlers"
 	"github.com/shridarpatil/whatomate/internal/models"
+	"github.com/shridarpatil/whatomate/internal/storage"
 	"github.com/shridarpatil/whatomate/test/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -357,4 +360,93 @@ func TestApp_ServeMedia_Unauthorized(t *testing.T) {
 
 	require.NoError(t, app.ServeMedia(req))
 	assert.Equal(t, fasthttp.StatusUnauthorized, testutil.GetResponseStatusCode(req))
+}
+
+// --- ServeMedia: S3/R2 storage, expired videos ---
+
+// withFakeS3 points the app at a fake S3 endpoint that answers HEAD with
+// headStatus, and counts HEAD requests.
+func withFakeS3(t *testing.T, app *handlers.App, headStatus int) *int {
+	t.Helper()
+	heads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			heads++
+		}
+		w.WriteHeader(headStatus)
+	}))
+	t.Cleanup(srv.Close)
+	if app.Config == nil {
+		app.Config = &config.Config{
+			JWT: config.JWTConfig{Secret: testutil.TestJWTSecret, AccessExpiryMins: 15, RefreshExpiryDays: 7},
+		}
+	}
+	app.Config.Storage = config.StorageConfig{
+		Type: "s3", S3Bucket: "bucket", S3Region: "auto", S3Key: "k", S3Secret: "s", S3Endpoint: srv.URL,
+	}
+	c, err := storage.NewS3Client(&app.Config.Storage)
+	require.NoError(t, err)
+	app.S3Client = c
+	return &heads
+}
+
+func serveMediaAs(t *testing.T, app *handlers.App, msgType models.MessageType, mime, path string) *fasthttp.RequestCtx {
+	t.Helper()
+	org := testutil.CreateTestOrganization(t, app.DB)
+	role := testutil.CreateTestRoleWithKeys(t, app.DB, org.ID, "media-reader", []string{"contacts:read"})
+	user := testutil.CreateTestUser(t, app.DB, org.ID, testutil.WithRoleID(&role.ID))
+	contact := testutil.CreateTestContact(t, app.DB, org.ID)
+	msg := makeMediaMessage(t, app, org.ID, contact.ID, path)
+	require.NoError(t, app.DB.Model(msg).Updates(map[string]any{"message_type": msgType, "media_mime_type": mime}).Error)
+
+	req := testutil.NewGETRequest(t)
+	testutil.SetAuthContext(req, org.ID, user.ID)
+	testutil.SetPathParam(req, "message_id", msg.ID.String())
+	require.NoError(t, app.ServeMedia(req))
+	return req.RequestCtx
+}
+
+func TestApp_ServeMedia_S3_ExpiredVideoReturnsGone(t *testing.T) {
+	app := newTestApp(t)
+	heads := withFakeS3(t, app, http.StatusNotFound)
+
+	ctx := serveMediaAs(t, app, models.MessageTypeVideo, "video/mp4", "videos/gone.mp4")
+	assert.Equal(t, fasthttp.StatusGone, ctx.Response.StatusCode())
+	assert.Contains(t, string(ctx.Response.Body()), "Media expired")
+	assert.Equal(t, 1, *heads)
+}
+
+func TestApp_ServeMedia_S3_ExistingVideoRedirects(t *testing.T) {
+	app := newTestApp(t)
+	heads := withFakeS3(t, app, http.StatusOK)
+
+	ctx := serveMediaAs(t, app, models.MessageTypeVideo, "video/mp4", "videos/ok.mp4")
+	assert.Equal(t, fasthttp.StatusFound, ctx.Response.StatusCode())
+	assert.Contains(t, string(ctx.Response.Header.Peek("Location")), "/bucket/media/videos/ok.mp4")
+	assert.Equal(t, 1, *heads)
+}
+
+func TestApp_ServeMedia_S3_TemplateHeaderVideoExpired(t *testing.T) {
+	app := newTestApp(t)
+	withFakeS3(t, app, http.StatusNotFound)
+
+	ctx := serveMediaAs(t, app, models.MessageTypeTemplate, "video/mp4", "videos/hdr.mp4")
+	assert.Equal(t, fasthttp.StatusGone, ctx.Response.StatusCode())
+}
+
+func TestApp_ServeMedia_S3_ImageSkipsExistenceCheck(t *testing.T) {
+	app := newTestApp(t)
+	heads := withFakeS3(t, app, http.StatusNotFound)
+
+	ctx := serveMediaAs(t, app, models.MessageTypeImage, "image/jpeg", "images/a.jpg")
+	assert.Equal(t, fasthttp.StatusFound, ctx.Response.StatusCode(), "images are not checked, so they redirect as before")
+	assert.Equal(t, 0, *heads)
+}
+
+func TestApp_ServeMedia_S3_CheckErrorFailsOpen(t *testing.T) {
+	app := newTestApp(t)
+	withFakeS3(t, app, http.StatusForbidden)
+
+	ctx := serveMediaAs(t, app, models.MessageTypeVideo, "video/mp4", "videos/x.mp4")
+	assert.Equal(t, fasthttp.StatusFound, ctx.Response.StatusCode(), "if the check itself fails, still serve the video")
 }

@@ -52,6 +52,22 @@ const currentKind = computed<Kind>(() => (current.value ? mediaKind(current.valu
 const currentUrl = computed(() => (current.value ? mediaUrl(current.value) : ''))
 const filename = computed(() => current.value?.media_filename || '')
 
+// A video can be gone from storage (lifecycle rule). On a load error, ask the
+// server why: 410 = expired. Keyed by message id so paging away and back keeps it.
+const videoStatus = ref<Record<string, 'expired' | 'error'>>({})
+async function onVideoError() {
+  const m = current.value
+  if (!m || videoStatus.value[m.id]) return
+  let status: 'expired' | 'error' = 'error'
+  try {
+    const res = await fetch(mediaUrl(m), { redirect: 'manual', credentials: 'same-origin' })
+    if (res.status === 410) status = 'expired'
+  } catch {
+    // network failure: keep the generic message
+  }
+  videoStatus.value = { ...videoStatus.value, [m.id]: status }
+}
+
 // --- Navigation ---------------------------------------------------------
 function prev() { if (hasPrev.value) index.value -= 1 }
 function next() { if (hasNext.value) index.value += 1 }
@@ -230,11 +246,21 @@ function closeOnBackdrop() { open.value = false }
           />
 
           <!-- Video -->
+          <p
+            v-else-if="open && current && currentKind === 'video' && videoStatus[current.id]"
+            class="text-light"
+            data-media-unavailable
+          >
+            {{ videoStatus[current.id] === 'expired'
+              ? $t('chat.videoExpired', 'This video has expired and is no longer stored')
+              : $t('chat.videoUnavailable', "This video couldn't be loaded") }}
+          </p>
           <video
             v-else-if="open && current && currentKind === 'video'"
             :src="currentUrl"
             controls
             class="media-fit"
+            @error="onVideoError"
           />
 
           <!-- PDF -->
