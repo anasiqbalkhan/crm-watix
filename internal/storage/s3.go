@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/shridarpatil/whatomate/internal/config"
@@ -19,26 +20,41 @@ type S3Client struct {
 }
 
 // NewS3Client creates a new S3 client from the application's StorageConfig.
+//
+// Static credentials (s3_key/s3_secret) are an explicit opt-in. When they are
+// not set, the AWS default credential chain is used, so an attached IAM role
+// works: environment variables, shared config, EKS IRSA, ECS task role, and
+// EC2 instance profile.
 func NewS3Client(cfg *config.StorageConfig) (*S3Client, error) {
 	if cfg.S3Bucket == "" || cfg.S3Region == "" {
 		return nil, fmt.Errorf("s3_bucket and s3_region are required")
 	}
 
-	opts := s3.Options{
-		Region: cfg.S3Region,
+	loadOpts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithRegion(cfg.S3Region),
 	}
-
 	if cfg.S3Key != "" && cfg.S3Secret != "" {
-		opts.Credentials = credentials.NewStaticCredentialsProvider(cfg.S3Key, cfg.S3Secret, "")
+		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(cfg.S3Key, cfg.S3Secret, ""),
+		))
 	}
 
+	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), loadOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("load aws config: %w", err)
+	}
+
+	// A custom endpoint points the client at an S3-compatible provider
+	// (Cloudflare R2, DigitalOcean Spaces, MinIO) instead of AWS.
+	var clientOpts []func(*s3.Options)
 	if cfg.S3Endpoint != "" {
-		opts.BaseEndpoint = aws.String(cfg.S3Endpoint)
-		opts.UsePathStyle = true
+		clientOpts = append(clientOpts, func(o *s3.Options) {
+			o.BaseEndpoint = aws.String(cfg.S3Endpoint)
+			o.UsePathStyle = true
+		})
 	}
 
-	client := s3.New(opts)
-	return &S3Client{client: client, bucket: cfg.S3Bucket}, nil
+	return &S3Client{client: s3.NewFromConfig(awsCfg, clientOpts...), bucket: cfg.S3Bucket}, nil
 }
 
 // Upload uploads a file to S3 at the given key.

@@ -1,7 +1,9 @@
 package storage_test
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/shridarpatil/whatomate/internal/config"
 	"github.com/shridarpatil/whatomate/internal/storage"
@@ -45,4 +47,39 @@ func TestNewS3Client_AcceptsStaticCredentials(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.NotNil(t, c)
+}
+
+// Without s3_key/s3_secret the AWS default credential chain is used, so an
+// attached IAM role (or, here, the environment) supplies the credentials.
+func TestNewS3Client_UsesDefaultCredentialChain(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAFROMENV")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "envsecret")
+
+	c, err := storage.NewS3Client(&config.StorageConfig{
+		S3Bucket: "b",
+		S3Region: "us-east-1",
+	})
+	require.NoError(t, err)
+
+	url, err := c.GetPresignedURL(context.Background(), "recordings/1.wav", 15*time.Minute)
+	require.NoError(t, err)
+	assert.Contains(t, url, "AKIAFROMENV")
+}
+
+// A custom endpoint (Cloudflare R2 in production) must be used instead of AWS,
+// with path-style addressing. Presigning is offline, so this needs no network.
+func TestNewS3Client_CustomEndpoint_UsedForPresignedURLs(t *testing.T) {
+	c, err := storage.NewS3Client(&config.StorageConfig{
+		S3Bucket:   "watix-media",
+		S3Region:   "auto",
+		S3Key:      "key",
+		S3Secret:   "secret",
+		S3Endpoint: "https://acct123.r2.cloudflarestorage.com",
+	})
+	require.NoError(t, err)
+
+	url, err := c.GetPresignedURL(context.Background(), "media/images/a.jpg", 15*time.Minute)
+	require.NoError(t, err)
+	assert.Contains(t, url, "https://acct123.r2.cloudflarestorage.com/watix-media/media/images/a.jpg")
+	assert.NotContains(t, url, "amazonaws.com")
 }
