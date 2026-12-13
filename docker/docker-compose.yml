@@ -36,6 +36,12 @@ services:
       - ./uploads:/app/uploads:rw
       - ./config.toml:/app/config.toml:ro
     command: ["server", "-migrate", "-config", "/app/config.toml"]
+    # Cap the container log (it reached 11 GB with no limit): 3 files x 50 MB.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
 
   # PostgreSQL database
   db:
