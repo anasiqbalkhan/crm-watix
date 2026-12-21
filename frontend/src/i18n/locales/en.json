@@ -155,7 +155,7 @@
     "invalidCredentials": "Invalid credentials",
     "sessionExpired": "Your session has expired. Please login again.",
     "welcomeTitle": "Welcome to {name}",
-    "poweredBy": "Powered by",
+    "poweredBy": "Powered By",
     "welcomeSubtitle": "Enter your credentials to access your account",
     "emailPlaceholder": "name{'@'}example.com",
     "enterEmailPassword": "Please enter email and password",

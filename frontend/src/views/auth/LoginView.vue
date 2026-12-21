@@ -149,7 +149,7 @@ const initiateSSO = (provider: string) => {
         </article>
         <p class="text-light align-center">
           {{ $t('auth.poweredBy') }}
-          <a href="https://whatomate.io/" target="_blank" rel="noopener noreferrer">Whatomate</a>
+          <a href="https://devsol.pk" target="_blank" rel="noopener noreferrer">Devsol</a>
         </p>
     </div>
   </main>
